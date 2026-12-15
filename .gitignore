@@ -1,0 +1,11 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+config.json
+playlists.json
+.DS_Store
+Thumbs.db

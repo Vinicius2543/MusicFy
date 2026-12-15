@@ -1,0 +1,530 @@
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import urllib.parse
+import urllib.request
+import json
+from urllib.parse import parse_qs, urlparse
+from utils.helpers import get_default_download_folder
+from utils.library_scanner import (
+    _classificar_fallback_local,
+    consultar_genero_online,
+    gravar_genero_no_arquivo,
+)
+
+
+def get_short_path_name(long_name):
+    """Converte caminhos do Windows para o formato curto 8.3 para evitar erros de SSL com acentos."""
+    try:
+        buf_size = 260
+        buf = ctypes.create_unicode_buffer(buf_size)
+        get_short_path = ctypes.windll.kernel32.GetShortPathNameW
+        if get_short_path(long_name, buf, buf_size):
+            return buf.value
+    except Exception:
+        pass
+    return long_name
+
+
+def _registrar_app_id_windows():
+    """Registra o AppUserModelID 'MusicFy.Downloader' no Windows para notificações com nome próprio."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+
+        key_path = r"Software\Classes\AppUserModelId\MusicFy.Downloader"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "MusicFy")
+    except Exception:
+        pass
+
+
+def notificar_windows(titulo: str, mensagem: str):
+    """Envia uma notificação nativa no Windows 10/11 exibindo o nome MusicFy."""
+    if os.name != "nt":
+        return
+    try:
+        _registrar_app_id_windows()
+        from winotify import Notification, audio
+
+        toast = Notification(
+            app_id="MusicFy.Downloader",
+            title=titulo,
+            msg=mensagem,
+            duration="short",
+        )
+        toast.set_audio(audio.Default, loop=False)
+        toast.show()
+    except Exception:
+        pass
+
+
+def buscar_e_salvar_lrc_lrclib(caminho_audio: str, log_fn=None):
+    """Busca letra sincronizada (.lrc) na API gratuita do LRCLIB usando os metadados do arquivo."""
+    try:
+        from mutagen import File as MutagenFile
+
+        lrc_path = os.path.splitext(caminho_audio)[0] + ".lrc"
+        if os.path.exists(lrc_path):
+            return
+
+        audio = MutagenFile(caminho_audio, easy=True)
+        titulo = ""
+        artista = ""
+        if audio and audio.tags:
+            titulo = str(audio.tags.get("title", [""])[0]).strip()
+            artista = str(audio.tags.get("artist", [""])[0]).strip()
+
+        if not titulo:
+            nome_base = os.path.splitext(os.path.basename(caminho_audio))[0]
+            if " - " in nome_base:
+                artista, titulo = nome_base.split(" - ", 1)
+            else:
+                titulo = nome_base
+
+        query = urllib.parse.urlencode({"track_name": titulo, "artist_name": artista})
+        url_api = f"https://lrclib.net/api/search?{query}"
+        req = urllib.request.Request(url_api, headers={"User-Agent": "MusicFy/1.0"})
+
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resultados = json.loads(resp.read().decode("utf-8"))
+
+        for item in resultados:
+            synced = item.get("syncedLyrics")
+            if synced:
+                with open(lrc_path, "w", encoding="utf-8") as f:
+                    f.write(synced)
+                if log_fn:
+                    log_fn(f"[LETRA] Sincronizada (.lrc) salva: {os.path.basename(lrc_path)}")
+                return
+    except Exception:
+        pass
+
+
+def identificar_e_gravar_genero_arquivo(caminho_audio: str, log_fn=None):
+    """Descobre o gênero oficial via iTunes API (com fallback local) e grava no arquivo."""
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(caminho_audio, easy=True)
+        titulo = ""
+        artista = ""
+        if audio and audio.tags:
+            titulo = str(audio.tags.get("title", [""])[0]).strip()
+            artista = str(audio.tags.get("artist", [""])[0]).strip()
+
+        if not titulo:
+            nome_base = os.path.splitext(os.path.basename(caminho_audio))[0]
+            if " - " in nome_base:
+                artista, titulo = nome_base.split(" - ", 1)
+            else:
+                titulo = nome_base
+
+        genero_real = consultar_genero_online(titulo, artista)
+        if not genero_real:
+            genero_real = _classificar_fallback_local(titulo, artista)
+
+        if genero_real and genero_real != "Outros":
+            gravar_genero_no_arquivo(caminho_audio, genero_real)
+            if log_fn:
+                log_fn(f"[GÊNERO] '{os.path.basename(caminho_audio)}' -> {genero_real}")
+    except Exception:
+        pass
+
+
+class DownloadService:
+
+    def __init__(self, output_path: str = None):
+        self.output_path = output_path or get_default_download_folder()
+        self.is_running = False
+        self.processo = None
+        self._cancelado = False
+
+    def cancel_download(self):
+        if self.is_running:
+            self._cancelado = True
+            if self.processo:
+                try:
+                    self.processo.terminate()
+                except Exception:
+                    pass
+
+    def _eh_url_youtube(self, url: str) -> bool:
+        u = url.lower()
+        return "youtube.com" in u or "youtu.be" in u or "music.youtube.com" in u
+
+    def _analisar_url_youtube(self, url: str) -> tuple[str, bool]:
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        if "/playlist" in parsed.path and "list" in query:
+            return url, True
+        if "list" in query:
+            return url, True
+        return url, False
+
+    def _executar_fila(
+        self,
+        urls: list[str],
+        output_dir: str,
+        audio_format: str = "mp3",
+        bitrate: str = "320k",
+        use_playlist_subfolder: bool = True,
+        generate_lrc: bool = False,
+        normalize_audio: bool = False,
+        log_callback=None,
+        progress_callback=None,
+        queue_item_callback=None,
+        on_complete=None,
+    ):
+        self.is_running = True
+        self._cancelado = False
+        sucesso_geral = True
+        total_urls = len(urls)
+
+        relatorio = {
+            "baixadas": 0,
+            "puladas": 0,
+            "falhas": [],
+            "cancelado": False,
+        }
+
+        def log(mensagem: str):
+            if log_callback and callable(log_callback):
+                try:
+                    log_callback(mensagem)
+                except Exception:
+                    pass
+
+        def reportar_progresso(atual: int, total: int, status_texto: str = ""):
+            if progress_callback and callable(progress_callback):
+                try:
+                    progress_callback(atual, total, status_texto)
+                except Exception:
+                    pass
+
+        def atualizar_item_fila(indice: int, estado: str):
+            if queue_item_callback and callable(queue_item_callback):
+                try:
+                    queue_item_callback(indice, estado)
+                except Exception:
+                    pass
+
+        try:
+            destino = output_dir or self.output_path
+            os.makedirs(destino, exist_ok=True)
+            archive_file = os.path.join(destino, ".spotdl_historico.txt")
+            python_executable = sys.executable
+
+            arquivos_antes = set()
+            for r, _, fs in os.walk(destino):
+                for fn in fs:
+                    if fn.lower().endswith((".mp3", ".m4a")):
+                        arquivos_antes.add(os.path.join(r, fn))
+
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+
+            try:
+                import certifi
+
+                short_cert_path = get_short_path_name(certifi.where())
+                env["CURL_CA_BUNDLE"] = short_cert_path
+                env["SSL_CERT_FILE"] = short_cert_path
+                env["REQUESTS_CA_BUNDLE"] = short_cert_path
+            except Exception:
+                pass
+
+            formato = audio_format.lower() if audio_format in ("mp3", "m4a") else "mp3"
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            regex_total = re.compile(r"Found\s+(\d+)\s+song", re.IGNORECASE)
+
+            ffmpeg_args = "ffmpeg:-ar 44100"
+            if normalize_audio:
+                ffmpeg_args = "ffmpeg:-ar 44100 -af loudnorm=I=-14:TP=-1:LRA=11"
+
+            for idx, target_url in enumerate(urls):
+                if self._cancelado:
+                    atualizar_item_fila(idx, "cancelado")
+                    continue
+
+                atualizar_item_fila(idx, "baixando")
+                prefixo_fila = f"[{idx + 1}/{total_urls}] " if total_urls > 1 else ""
+                log(f"\n[FILA] {prefixo_fila}Processando: {target_url}")
+                reportar_progresso(0, 0, f"{prefixo_fila}Consultando metadados...")
+
+                eh_yt = self._eh_url_youtube(target_url)
+
+                if eh_yt:
+                    url_yt_final, eh_playlist_yt = self._analisar_url_youtube(target_url)
+                    yt_template = os.path.join(
+                        destino,
+                        "%(playlist_title)s" if (use_playlist_subfolder and eh_playlist_yt) else "",
+                        "%(title)s.%(ext)s",
+                    )
+                    comando = [
+                        python_executable,
+                        "-u",
+                        "-m",
+                        "yt_dlp",
+                        url_yt_final,
+                        "--js-runtimes",
+                        "deno",
+                        "--js-runtimes",
+                        "node",
+                        "-x",
+                        "--audio-format",
+                        formato,
+                        "--audio-quality",
+                        bitrate,
+                        "--postprocessor-args",
+                        ffmpeg_args,
+                        "--embed-thumbnail",
+                        "--add-metadata",
+                        "--download-archive",
+                        archive_file,
+                        "-o",
+                        yt_template,
+                    ]
+                    if not eh_playlist_yt:
+                        comando.append("--no-playlist")
+                else:
+                    is_playlist_ou_album = (
+                        "playlist" in target_url.lower()
+                        or "album" in target_url.lower()
+                    )
+                    if use_playlist_subfolder and is_playlist_ou_album:
+                        output_template = os.path.join(
+                            destino, "{list-name}", "{artist} - {title}.{output-ext}"
+                        )
+                    else:
+                        output_template = os.path.join(
+                            destino, "{artist} - {title}.{output-ext}"
+                        )
+
+                    comando = [
+                        python_executable,
+                        "-u",
+                        "-m",
+                        "spotdl",
+                        "download",
+                        target_url,
+                        "--output",
+                        output_template,
+                        "--archive",
+                        archive_file,
+                        "--overwrite",
+                        "skip",
+                        "--threads",
+                        "12",
+                        "--format",
+                        formato,
+                        "--bitrate",
+                        bitrate,
+                        "--simple-tui",
+                        "--audio",
+                        "youtube-music",
+                        "youtube",
+                    ]
+                    if normalize_audio:
+                        comando.extend(["--ffmpeg-args", "-af loudnorm=I=-14:TP=-1:LRA=11"])
+                    if generate_lrc:
+                        comando.extend(
+                            ["--generate-lrc", "--lyrics", "synced", "musixmatch", "genius"]
+                        )
+
+                self.processo = subprocess.Popen(
+                    comando,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                    creationflags=creationflags,
+                )
+
+                total_faixas = 0
+                concluidas = 0
+                falhas_neste_item = 0
+
+                if self.processo.stdout:
+                    for linha in iter(self.processo.stdout.readline, ""):
+                        texto = linha.strip()
+                        if not texto:
+                            continue
+
+                        if "No supported JavaScript runtime" in texto or "yt-dlp/wiki/EJS" in texto:
+                            continue
+
+                        log(texto)
+
+                        match_total = regex_total.search(texto)
+                        if match_total:
+                            total_faixas = int(match_total.group(1))
+                            reportar_progresso(
+                                concluidas,
+                                total_faixas,
+                                f"{prefixo_fila}Encontradas {total_faixas} faixas...",
+                            )
+
+                        texto_lower = texto.lower()
+
+                        if texto_lower.startswith("downloaded ") or "[extractaudio]" in texto_lower:
+                            relatorio["baixadas"] += 1
+                            if total_faixas == 0:
+                                total_faixas = 1
+                            concluidas = min(concluidas + 1, total_faixas)
+                            reportar_progresso(
+                                concluidas,
+                                total_faixas,
+                                f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
+                            )
+
+                        elif (
+                            texto_lower.startswith("skipping ")
+                            or "has already been recorded in the archive" in texto_lower
+                        ):
+                            relatorio["puladas"] += 1
+                            if total_faixas == 0:
+                                total_faixas = 1
+                            concluidas = min(concluidas + 1, total_faixas)
+                            reportar_progresso(
+                                concluidas,
+                                total_faixas,
+                                f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
+                            )
+
+                        elif (
+                            "audioprovidererror" in texto_lower
+                            or "lookuperror" in texto_lower
+                            or texto_lower.startswith("error:")
+                        ):
+                            falhas_neste_item += 1
+                            relatorio["falhas"].append(
+                                {
+                                    "nome": texto[:90],
+                                    "motivo": "Falha ao buscar/baixar áudio",
+                                    "url_origem": target_url,
+                                }
+                            )
+                            if total_faixas == 0:
+                                total_faixas = 1
+                            concluidas = min(concluidas + 1, total_faixas)
+                            reportar_progresso(
+                                concluidas,
+                                total_faixas,
+                                f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
+                            )
+
+                    self.processo.stdout.close()
+
+                self.processo.wait()
+
+                if self._cancelado:
+                    atualizar_item_fila(idx, "cancelado")
+                    relatorio["cancelado"] = True
+                    sucesso_geral = False
+                    break
+                elif self.processo.returncode == 0 and falhas_neste_item == 0:
+                    atualizar_item_fila(idx, "concluido")
+                elif self.processo.returncode == 0 and falhas_neste_item > 0:
+                    atualizar_item_fila(idx, "erro")
+                    sucesso_geral = False
+                else:
+                    atualizar_item_fila(idx, "erro")
+                    sucesso_geral = False
+                    if falhas_neste_item == 0:
+                        relatorio["falhas"].append(
+                            {
+                                "nome": target_url,
+                                "motivo": f"Erro de execução (código {self.processo.returncode})",
+                                "url_origem": target_url,
+                            }
+                        )
+
+            if not self._cancelado:
+                for r, _, fs in os.walk(destino):
+                    for fn in fs:
+                        if fn.lower().endswith((".mp3", ".m4a")):
+                            caminho_completo = os.path.join(r, fn)
+                            if caminho_completo not in arquivos_antes:
+                                identificar_e_gravar_genero_arquivo(caminho_completo, log)
+                                if generate_lrc:
+                                    buscar_e_salvar_lrc_lrclib(caminho_completo, log)
+
+            if self._cancelado:
+                log("[AVISO] Fila cancelada pelo usuário.")
+                reportar_progresso(0, 0, "Cancelado pelo usuário.")
+            else:
+                status_final = (
+                    f"Concluído! {relatorio['baixadas']} baixada(s), "
+                    f"{relatorio['puladas']} pulada(s), "
+                    f"{len(relatorio['falhas'])} falha(s)"
+                )
+                reportar_progresso(1, 1, status_final)
+                log(f"\n[SISTEMA] {status_final}")
+                notificar_windows(
+                    "Processamento Concluído",
+                    f"Baixadas: {relatorio['baixadas']} | Puladas: {relatorio['puladas']} | Falhas: {len(relatorio['falhas'])}",
+                )
+
+        except Exception as e:
+            sucesso_geral = False
+            log(f"[ERRO] Falha crítica na fila de download: {e}")
+        finally:
+            self.is_running = False
+            self.processo = None
+            if on_complete and callable(on_complete):
+                try:
+                    on_complete(sucesso_geral, relatorio)
+                except Exception:
+                    pass
+
+    def start_queue(
+        self,
+        urls: list[str],
+        output_path: str = None,
+        audio_format: str = "mp3",
+        bitrate: str = "320k",
+        use_playlist_subfolder: bool = True,
+        generate_lrc: bool = False,
+        normalize_audio: bool = False,
+        log_callback=None,
+        progress_callback=None,
+        queue_item_callback=None,
+        on_complete=None,
+    ):
+        if self.is_running:
+            if log_callback:
+                log_callback("[AVISO] Já existe um download em andamento.")
+            return
+
+        if not urls:
+            if log_callback:
+                log_callback("[ERRO] Adicione pelo menos um link à fila.")
+            return
+
+        thread = threading.Thread(
+            target=self._executar_fila,
+            args=(
+                urls,
+                output_path,
+                audio_format,
+                bitrate,
+                use_playlist_subfolder,
+                generate_lrc,
+                normalize_audio,
+                log_callback,
+                progress_callback,
+                queue_item_callback,
+                on_complete,
+            ),
+            daemon=True,
+        )
+        thread.start()

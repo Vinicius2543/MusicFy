@@ -1,0 +1,9 @@
+flet>=0.25.0
+flet-audio
+spotdl
+yt-dlp
+mutagen
+pillow
+faster-whisper
+certifi
+winotify

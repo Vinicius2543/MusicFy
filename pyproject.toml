@@ -1,0 +1,24 @@
+[project]
+name = "musicfy"
+version = "1.0.0"
+description = "Downloader e Biblioteca Musical para Spotify e YouTube com Player Integrado e Letras Sincronizadas (Whisper IA)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "flet>=0.25.0",
+    "flet-audio",
+    "spotdl",
+    "yt-dlp",
+    "mutagen",
+    "pillow",
+    "faster-whisper",
+]
+
+[tool.flet]
+org = "com.vinicius.musicfy"
+product = "MusicFy"
+company = "MusicFy"
+copyright = "Copyright (C) 2026 MusicFy"
+
+[tool.flet.app]
+path = "src"
