@@ -1,12 +1,15 @@
+import contextlib
 import ctypes
+import io
+import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import urllib.parse
 import urllib.request
-import json
 from urllib.parse import parse_qs, urlparse
 from utils.helpers import get_default_download_folder
 from utils.library_scanner import (
@@ -99,7 +102,9 @@ def buscar_e_salvar_lrc_lrclib(caminho_audio: str, log_fn=None):
                 with open(lrc_path, "w", encoding="utf-8") as f:
                     f.write(synced)
                 if log_fn:
-                    log_fn(f"[LETRA] Sincronizada (.lrc) salva: {os.path.basename(lrc_path)}")
+                    log_fn(
+                        f"[LETRA] Sincronizada (.lrc) salva: {os.path.basename(lrc_path)}"
+                    )
                 return
     except Exception:
         pass
@@ -131,9 +136,82 @@ def identificar_e_gravar_genero_arquivo(caminho_audio: str, log_fn=None):
         if genero_real and genero_real != "Outros":
             gravar_genero_no_arquivo(caminho_audio, genero_real)
             if log_fn:
-                log_fn(f"[GÊNERO] '{os.path.basename(caminho_audio)}' -> {genero_real}")
+                log_fn(
+                    f"[GÊNERO] '{os.path.basename(caminho_audio)}' -> {genero_real}"
+                )
     except Exception:
         pass
+
+
+def _executar_modulo_empacotado(
+    modulo: str, args: list[str], processar_linha_fn
+) -> int:
+    """
+    Executa yt_dlp ou spotdl diretamente em memória quando rodando como .exe (PyInstaller),
+    repassando cada linha de saída para o mesmo parser da fila sem abrir outra janela.
+    """
+
+    class _LineRouter(io.TextIOBase):
+        def __init__(self):
+            self._buf = ""
+
+        def write(self, s):
+            if not s:
+                return 0
+            self._buf += s
+            while "\n" in self._buf or "\r" in self._buf:
+                partes = re.split(r"[\r\n]+", self._buf, maxsplit=1)
+                if len(partes) == 2:
+                    linha, self._buf = partes
+                    if linha.strip():
+                        processar_linha_fn(linha)
+                else:
+                    break
+            return len(s)
+
+        def flush(self):
+            if self._buf.strip():
+                processar_linha_fn(self._buf)
+                self._buf = ""
+
+    router = _LineRouter()
+    old_argv = sys.argv[:]
+    orig_signal = signal.signal
+
+    def _safe_signal(sig, handler):
+        if threading.current_thread() is threading.main_thread():
+            return orig_signal(sig, handler)
+        return None
+
+    signal.signal = _safe_signal
+    try:
+        with contextlib.redirect_stdout(router), contextlib.redirect_stderr(router):
+            if modulo == "spotdl":
+                from spotdl.console.entry_point import console_entry_point
+                from spotdl.utils.spotify import SpotifyClient
+
+                SpotifyClient._instance = None
+                sys.argv = ["spotdl"] + args
+                console_entry_point()
+                router.flush()
+                return 0
+            elif modulo == "yt_dlp":
+                import yt_dlp
+
+                yt_dlp.main(args)
+                router.flush()
+                return 0
+    except SystemExit as e:
+        router.flush()
+        return int(e.code) if isinstance(e.code, int) else 0
+    except Exception as e:
+        router.flush()
+        processar_linha_fn(f"ERROR: Falha interna ({modulo}): {e}")
+        return 1
+    finally:
+        signal.signal = orig_signal
+        sys.argv = old_argv
+    return 1
 
 
 class DownloadService:
@@ -236,6 +314,9 @@ class DownloadService:
                 env["CURL_CA_BUNDLE"] = short_cert_path
                 env["SSL_CERT_FILE"] = short_cert_path
                 env["REQUESTS_CA_BUNDLE"] = short_cert_path
+                os.environ["CURL_CA_BUNDLE"] = short_cert_path
+                os.environ["SSL_CERT_FILE"] = short_cert_path
+                os.environ["REQUESTS_CA_BUNDLE"] = short_cert_path
             except Exception:
                 pass
 
@@ -257,20 +338,42 @@ class DownloadService:
                 log(f"\n[FILA] {prefixo_fila}Processando: {target_url}")
                 reportar_progresso(0, 0, f"{prefixo_fila}Consultando metadados...")
 
+                # Checagem instantânea no histórico local antes de consultar a rede
+                id_match = re.search(
+                    r"(?:track/|watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11,22})",
+                    target_url,
+                )
+                if id_match and os.path.exists(archive_file):
+                    mid = id_match.group(1)
+                    try:
+                        with open(
+                            archive_file, "r", encoding="utf-8", errors="ignore"
+                        ) as af:
+                            historico_txt = af.read()
+                        if mid in historico_txt:
+                            relatorio["puladas"] += 1
+                            log(f"[PULADA] Faixa já consta no histórico local ({mid}).")
+                            reportar_progresso(
+                                1, 1, f"{prefixo_fila}Já baixada (pulada)."
+                            )
+                            atualizar_item_fila(idx, "concluido")
+                            continue
+                    except Exception:
+                        pass
+
                 eh_yt = self._eh_url_youtube(target_url)
 
                 if eh_yt:
                     url_yt_final, eh_playlist_yt = self._analisar_url_youtube(target_url)
                     yt_template = os.path.join(
                         destino,
-                        "%(playlist_title)s" if (use_playlist_subfolder and eh_playlist_yt) else "",
+                        "%(playlist_title)s"
+                        if (use_playlist_subfolder and eh_playlist_yt)
+                        else "",
                         "%(title)s.%(ext)s",
                     )
-                    comando = [
-                        python_executable,
-                        "-u",
-                        "-m",
-                        "yt_dlp",
+                    modulo_nome = "yt_dlp"
+                    modulo_args = [
                         url_yt_final,
                         "--js-runtimes",
                         "deno",
@@ -291,7 +394,7 @@ class DownloadService:
                         yt_template,
                     ]
                     if not eh_playlist_yt:
-                        comando.append("--no-playlist")
+                        modulo_args.append("--no-playlist")
                 else:
                     is_playlist_ou_album = (
                         "playlist" in target_url.lower()
@@ -306,11 +409,8 @@ class DownloadService:
                             destino, "{artist} - {title}.{output-ext}"
                         )
 
-                    comando = [
-                        python_executable,
-                        "-u",
-                        "-m",
-                        "spotdl",
+                    modulo_nome = "spotdl"
+                    modulo_args = [
                         "download",
                         target_url,
                         "--output",
@@ -331,109 +431,145 @@ class DownloadService:
                         "youtube",
                     ]
                     if normalize_audio:
-                        comando.extend(["--ffmpeg-args", "-af loudnorm=I=-14:TP=-1:LRA=11"])
-                    if generate_lrc:
-                        comando.extend(
-                            ["--generate-lrc", "--lyrics", "synced", "musixmatch", "genius"]
+                        modulo_args.extend(
+                            ["--ffmpeg-args", "-af loudnorm=I=-14:TP=-1:LRA=11"]
                         )
-
-                self.processo = subprocess.Popen(
-                    comando,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=env,
-                    creationflags=creationflags,
-                )
+                    if generate_lrc:
+                        modulo_args.extend(
+                            [
+                                "--generate-lrc",
+                                "--lyrics",
+                                "synced",
+                                "musixmatch",
+                                "genius",
+                            ]
+                        )
 
                 total_faixas = 0
                 concluidas = 0
                 falhas_neste_item = 0
 
-                if self.processo.stdout:
-                    for linha in iter(self.processo.stdout.readline, ""):
-                        texto = linha.strip()
-                        if not texto:
-                            continue
+                def _processar_linha_saida(linha: str):
+                    nonlocal total_faixas, concluidas, falhas_neste_item
+                    texto = linha.strip()
+                    if not texto:
+                        return
 
-                        if "No supported JavaScript runtime" in texto or "yt-dlp/wiki/EJS" in texto:
-                            continue
+                    if (
+                        "No supported JavaScript runtime" in texto
+                        or "yt-dlp/wiki/EJS" in texto
+                    ):
+                        return
 
-                        log(texto)
+                    log(texto)
 
-                        match_total = regex_total.search(texto)
-                        if match_total:
-                            total_faixas = int(match_total.group(1))
-                            reportar_progresso(
-                                concluidas,
-                                total_faixas,
-                                f"{prefixo_fila}Encontradas {total_faixas} faixas...",
-                            )
+                    match_total = regex_total.search(texto)
+                    if match_total:
+                        total_faixas = int(match_total.group(1))
+                        reportar_progresso(
+                            concluidas,
+                            total_faixas,
+                            f"{prefixo_fila}Encontradas {total_faixas} faixas...",
+                        )
 
-                        texto_lower = texto.lower()
+                    texto_lower = texto.lower()
 
-                        if texto_lower.startswith("downloaded ") or "[extractaudio]" in texto_lower:
-                            relatorio["baixadas"] += 1
-                            if total_faixas == 0:
-                                total_faixas = 1
-                            concluidas = min(concluidas + 1, total_faixas)
-                            reportar_progresso(
-                                concluidas,
-                                total_faixas,
-                                f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
-                            )
+                    if (
+                        texto_lower.startswith("downloaded ")
+                        or "[extractaudio]" in texto_lower
+                    ):
+                        relatorio["baixadas"] += 1
+                        if total_faixas == 0:
+                            total_faixas = 1
+                        concluidas = min(concluidas + 1, total_faixas)
+                        reportar_progresso(
+                            concluidas,
+                            total_faixas,
+                            f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
+                        )
 
-                        elif (
-                            texto_lower.startswith("skipping ")
-                            or "has already been recorded in the archive" in texto_lower
-                        ):
-                            relatorio["puladas"] += 1
-                            if total_faixas == 0:
-                                total_faixas = 1
-                            concluidas = min(concluidas + 1, total_faixas)
-                            reportar_progresso(
-                                concluidas,
-                                total_faixas,
-                                f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
-                            )
+                    elif (
+                        texto_lower.startswith("skipping ")
+                        or "already exists" in texto_lower
+                        or "already in archive" in texto_lower
+                        or "has already been recorded in the archive" in texto_lower
+                    ):
+                        relatorio["puladas"] += 1
+                        if total_faixas == 0:
+                            total_faixas = 1
+                        concluidas = min(concluidas + 1, total_faixas)
+                        reportar_progresso(
+                            concluidas,
+                            total_faixas,
+                            f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
+                        )
 
-                        elif (
-                            "audioprovidererror" in texto_lower
-                            or "lookuperror" in texto_lower
-                            or texto_lower.startswith("error:")
-                        ):
-                            falhas_neste_item += 1
-                            relatorio["falhas"].append(
-                                {
-                                    "nome": texto[:90],
-                                    "motivo": "Falha ao buscar/baixar áudio",
-                                    "url_origem": target_url,
-                                }
-                            )
-                            if total_faixas == 0:
-                                total_faixas = 1
-                            concluidas = min(concluidas + 1, total_faixas)
-                            reportar_progresso(
-                                concluidas,
-                                total_faixas,
-                                f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
-                            )
+                    elif (
+                        "audioprovidererror" in texto_lower
+                        or "lookuperror" in texto_lower
+                        or texto_lower.startswith("error:")
+                    ):
+                        falhas_neste_item += 1
+                        relatorio["falhas"].append(
+                            {
+                                "nome": texto[:90],
+                                "motivo": "Falha ao buscar/baixar áudio",
+                                "url_origem": target_url,
+                            }
+                        )
+                        if total_faixas == 0:
+                            total_faixas = 1
+                        concluidas = min(concluidas + 1, total_faixas)
+                        reportar_progresso(
+                            concluidas,
+                            total_faixas,
+                            f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
+                        )
 
-                    self.processo.stdout.close()
+                if getattr(sys, "frozen", False):
+                    return_code = _executar_modulo_empacotado(
+                        modulo_nome, modulo_args, _processar_linha_saida
+                    )
+                else:
+                    comando = [python_executable, "-u", "-m", modulo_nome] + modulo_args
+                    self.processo = subprocess.Popen(
+                        comando,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        env=env,
+                        creationflags=creationflags,
+                    )
 
-                self.processo.wait()
+                    if self.processo.stdout:
+                        for linha in iter(self.processo.stdout.readline, ""):
+                            _processar_linha_saida(linha)
+                        self.processo.stdout.close()
+
+                    self.processo.wait()
+                    return_code = self.processo.returncode
 
                 if self._cancelado:
                     atualizar_item_fila(idx, "cancelado")
                     relatorio["cancelado"] = True
                     sucesso_geral = False
                     break
-                elif self.processo.returncode == 0 and falhas_neste_item == 0:
+                elif return_code == 0 and falhas_neste_item == 0:
+                    if concluidas == 0:
+                        relatorio["puladas"] += 1
+                        log("[PULADA] Faixa(s) já existente(s) na pasta de destino.")
+                        # Salva o ID no histórico local para pular instantaneamente nas próximas vezes
+                        if id_match:
+                            try:
+                                with open(archive_file, "a", encoding="utf-8") as af:
+                                    af.write(f"{id_match.group(1)}\n")
+                            except Exception:
+                                pass
                     atualizar_item_fila(idx, "concluido")
-                elif self.processo.returncode == 0 and falhas_neste_item > 0:
+                elif return_code == 0 and falhas_neste_item > 0:
                     atualizar_item_fila(idx, "erro")
                     sucesso_geral = False
                 else:
@@ -443,7 +579,7 @@ class DownloadService:
                         relatorio["falhas"].append(
                             {
                                 "nome": target_url,
-                                "motivo": f"Erro de execução (código {self.processo.returncode})",
+                                "motivo": f"Erro de execução (código {return_code})",
                                 "url_origem": target_url,
                             }
                         )
@@ -454,7 +590,9 @@ class DownloadService:
                         if fn.lower().endswith((".mp3", ".m4a")):
                             caminho_completo = os.path.join(r, fn)
                             if caminho_completo not in arquivos_antes:
-                                identificar_e_gravar_genero_arquivo(caminho_completo, log)
+                                identificar_e_gravar_genero_arquivo(
+                                    caminho_completo, log
+                                )
                                 if generate_lrc:
                                     buscar_e_salvar_lrc_lrclib(caminho_completo, log)
 

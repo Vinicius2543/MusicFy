@@ -84,7 +84,7 @@ class MusicFyApp:
         self.page.title = "MusicFy — Spotify & YouTube Downloader"
         self.page.window.width = 1040
         self.page.window.height = 760
-        self.page.window.min_width = 880
+        self.page.window.min_width = 960
         self.page.window.min_height = 660
         self.page.window.title_bar_hidden = True
         self.page.window.title_bar_buttons_hidden = True
@@ -132,9 +132,11 @@ class MusicFyApp:
             color=t["text_primary"],
         )
         self.subtitle_text = ft.Text(
-            "Downloader & Biblioteca Musical",
-            size=11,
-            color=t["text_muted"],
+         "Downloader & Biblioteca Musical",
+         size=11,
+         color=t["text_muted"],
+         max_lines=1,
+         overflow=ft.TextOverflow.ELLIPSIS,
         )
 
         self.btn_tab_downloader = ft.Button(

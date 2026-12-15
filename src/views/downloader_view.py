@@ -507,7 +507,10 @@ class DownloaderView:
             ico, cor = status_icons.get(item["status"], (ft.Icons.LINK, t["text_muted"]))
             origem = (
                 "YouTube"
-                if ("youtube.com" in item["url"].lower() or "youtu.be" in item["url"].lower())
+                if (
+                    "youtube.com" in item["url"].lower()
+                    or "youtu.be" in item["url"].lower()
+                )
                 else "Spotify"
             )
 
@@ -620,6 +623,7 @@ class DownloaderView:
             baixadas = relatorio.get("baixadas", 0)
             puladas = relatorio.get("puladas", 0)
             falhas = relatorio.get("falhas", [])
+            cancelado = relatorio.get("cancelado", False)
 
             self.stat_baixadas_text.value = f"{baixadas} Baixada(s)"
             self.stat_puladas_text.value = f"{puladas} Pulada(s)"
@@ -663,6 +667,14 @@ class DownloaderView:
             else:
                 self.failures_list_column.visible = False
                 self.btn_retry_failed.visible = False
+
+            # Limpa automaticamente da fila os links concluídos após finalizar
+            if not cancelado:
+                self.queue_items = [
+                    item
+                    for item in self.queue_items
+                    if item.get("status") not in ("concluido", "aguardando", "baixando")
+                ]
 
             self.report_card.visible = True
             self._render_queue_ui()
