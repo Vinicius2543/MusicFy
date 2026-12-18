@@ -4,12 +4,16 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 import urllib.request
+import zipfile
+from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 from utils.helpers import get_default_download_folder
 from utils.library_scanner import (
@@ -30,6 +34,187 @@ def get_short_path_name(long_name):
     except Exception:
         pass
     return long_name
+
+
+def _get_app_dir() -> str:
+    """Retorna a pasta raiz onde o MusicFy.exe (ou script) está sendo executado."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def resolver_pasta_segura(caminho: str | None) -> str:
+    """
+    Garante que o diretório retornado existe.
+    Se a pasta salva foi apagada ou é inválida, faz fallback seguro para a pasta padrão.
+    """
+    if caminho and os.path.isdir(caminho):
+        return caminho
+    padrao = get_default_download_folder()
+    try:
+        os.makedirs(padrao, exist_ok=True)
+    except Exception:
+        pass
+    return padrao
+
+
+def encontrar_ytdlp_externo() -> str | None:
+    """Procura por um yt-dlp.exe portátil ao lado do MusicFy.exe."""
+    candidatos = [
+        os.path.join(_get_app_dir(), "yt-dlp.exe"),
+        os.path.join(os.getcwd(), "yt-dlp.exe"),
+    ]
+    for path in candidatos:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def atualizar_ytdlp_externo(log_fn=None) -> tuple[bool, str]:
+    """
+    Baixa/atualiza o yt-dlp.exe portátil diretamente do GitHub oficial.
+    Permite manter downloads do YouTube funcionando a longo prazo sem recompilar o MusicFy.
+    """
+    url_oficial = (
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    )
+    destino = os.path.join(_get_app_dir(), "yt-dlp.exe")
+    temp_path = destino + ".tmp"
+    try:
+        if log_fn:
+            log_fn("[MOTOR] Verificando/baixando última versão do yt-dlp.exe...")
+        req = urllib.request.Request(
+            url_oficial, headers={"User-Agent": "MusicFy/1.1"}
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp, open(
+            temp_path, "wb"
+        ) as out_file:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out_file.write(chunk)
+        os.replace(temp_path, destino)
+        if log_fn:
+            log_fn(f"[MOTOR] yt-dlp.exe atualizado com sucesso em: {destino}")
+        return True, destino
+    except Exception as e:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
+        msg = f"Falha ao atualizar yt-dlp.exe: {e}"
+        if log_fn:
+            log_fn(f"[ERRO] {msg}")
+        return False, msg
+
+
+def encontrar_ffmpeg() -> str | None:
+    """Procura pelo ffmpeg.exe na pasta do app ou no PATH do Windows."""
+    candidatos = [
+        os.path.join(_get_app_dir(), "ffmpeg.exe"),
+        os.path.join(os.getcwd(), "ffmpeg.exe"),
+    ]
+    for path in candidatos:
+        if os.path.isfile(path):
+            return path
+    return shutil.which("ffmpeg")
+
+
+def baixar_ffmpeg_externo(log_fn=None) -> tuple[bool, str]:
+    """
+    Baixa o ffmpeg-release-essentials.zip oficial (gyan.dev), extrai apenas o ffmpeg.exe
+    para a pasta do MusicFy.exe e apaga o arquivo temporário.
+    """
+    url_ffmpeg = (
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    )
+    destino_exe = os.path.join(_get_app_dir(), "ffmpeg.exe")
+    temp_zip = None
+    try:
+        if log_fn:
+            log_fn(
+                "[MOTOR] FFmpeg não encontrado. Baixando ffmpeg.exe oficial (~90 MB)..."
+            )
+        fd, temp_zip = tempfile.mkstemp(suffix=".zip", prefix="musicfy_ffmpeg_")
+        os.close(fd)
+
+        req = urllib.request.Request(
+            url_ffmpeg, headers={"User-Agent": "MusicFy/1.1"}
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp, open(
+            temp_zip, "wb"
+        ) as out_file:
+            while True:
+                chunk = resp.read(131072)
+                if not chunk:
+                    break
+                out_file.write(chunk)
+
+        if log_fn:
+            log_fn("[MOTOR] Extraindo apenas ffmpeg.exe...")
+
+        encontrado = False
+        with zipfile.ZipFile(temp_zip, "r") as zf:
+            for member in zf.namelist():
+                if member.lower().endswith("/bin/ffmpeg.exe"):
+                    with zf.open(member) as src, open(
+                        destino_exe, "wb"
+                    ) as dst:
+                        shutil.copyfileobj(src, dst)
+                    encontrado = True
+                    break
+
+        if not encontrado:
+            raise RuntimeError("bin/ffmpeg.exe não encontrado dentro do pacote ZIP.")
+
+        if log_fn:
+            log_fn(f"[MOTOR] ffmpeg.exe pronto em: {destino_exe}")
+        return True, destino_exe
+    except Exception as e:
+        msg = f"Falha ao baixar FFmpeg: {e}"
+        if log_fn:
+            log_fn(f"[ERRO] {msg}")
+        return False, msg
+    finally:
+        if temp_zip and os.path.exists(temp_zip):
+            try:
+                os.remove(temp_zip)
+            except Exception:
+                pass
+
+
+def exportar_falhas_txt(falhas: list[dict], destino_pasta: str) -> str:
+    """
+    Exporta a lista de músicas que falharam ou não foram encontradas para um arquivo .txt.
+    Retorna o caminho completo do arquivo gerado.
+    """
+    pasta = resolver_pasta_segura(destino_pasta)
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    caminho_txt = os.path.join(pasta, f"MusicFy_Falhas_{timestamp}.txt")
+
+    linhas = [
+        "=== MusicFy - Relatório de Falhas de Download ===",
+        f"Data: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
+        f"Total de falhas: {len(falhas)}",
+        "=" * 49,
+        "",
+    ]
+    for i, item in enumerate(falhas, start=1):
+        nome = str(item.get("nome", "Desconhecida")).strip()
+        motivo = str(item.get("motivo", "Falha ao baixar")).strip()
+        url_origem = str(item.get("url_origem", "")).strip()
+        linhas.append(f"{i}. {nome}")
+        linhas.append(f"   Motivo: {motivo}")
+        if url_origem:
+            linhas.append(f"   Link: {url_origem}")
+        linhas.append("")
+
+    with open(caminho_txt, "w", encoding="utf-8") as f:
+        f.write("\n".join(linhas))
+
+    return caminho_txt
 
 
 def _registrar_app_id_windows():
@@ -91,7 +276,7 @@ def buscar_e_salvar_lrc_lrclib(caminho_audio: str, log_fn=None):
 
         query = urllib.parse.urlencode({"track_name": titulo, "artist_name": artista})
         url_api = f"https://lrclib.net/api/search?{query}"
-        req = urllib.request.Request(url_api, headers={"User-Agent": "MusicFy/1.0"})
+        req = urllib.request.Request(url_api, headers={"User-Agent": "MusicFy/1.1"})
 
         with urllib.request.urlopen(req, timeout=8) as resp:
             resultados = json.loads(resp.read().decode("utf-8"))
@@ -217,7 +402,7 @@ def _executar_modulo_empacotado(
 class DownloadService:
 
     def __init__(self, output_path: str = None):
-        self.output_path = output_path or get_default_download_folder()
+        self.output_path = resolver_pasta_segura(output_path)
         self.is_running = False
         self.processo = None
         self._cancelado = False
@@ -292,10 +477,29 @@ class DownloadService:
                     pass
 
         try:
-            destino = output_dir or self.output_path
+            destino_bruto = output_dir or self.output_path
+            destino = resolver_pasta_segura(destino_bruto)
+            if destino != destino_bruto and destino_bruto:
+                log(
+                    f"[AVISO] A pasta configurada não foi encontrada ({destino_bruto}). "
+                    f"Usando pasta padrão: {destino}"
+                )
+            self.output_path = destino
             os.makedirs(destino, exist_ok=True)
+
+            # Garante FFmpeg disponível (baixa automaticamente na 1ª vez se faltar)
+            if not encontrar_ffmpeg():
+                reportar_progresso(0, 0, "Baixando FFmpeg (primeira vez)...")
+                ok_ff, _ = baixar_ffmpeg_externo(log)
+                if not ok_ff:
+                    log(
+                        "[ERRO] Não foi possível baixar o FFmpeg automaticamente. "
+                        "Verifique sua conexão ou coloque ffmpeg.exe na pasta do app."
+                    )
+
             archive_file = os.path.join(destino, ".spotdl_historico.txt")
             python_executable = sys.executable
+            ytdlp_externo = encontrar_ytdlp_externo()
 
             arquivos_antes = set()
             for r, _, fs in os.walk(destino):
@@ -338,7 +542,6 @@ class DownloadService:
                 log(f"\n[FILA] {prefixo_fila}Processando: {target_url}")
                 reportar_progresso(0, 0, f"{prefixo_fila}Consultando metadados...")
 
-                # Checagem instantânea no histórico local antes de consultar a rede
                 id_match = re.search(
                     r"(?:track/|watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11,22})",
                     target_url,
@@ -379,6 +582,10 @@ class DownloadService:
                         "deno",
                         "--js-runtimes",
                         "node",
+                        "--retries",
+                        "5",
+                        "--fragment-retries",
+                        "5",
                         "-x",
                         "--audio-format",
                         formato,
@@ -429,6 +636,8 @@ class DownloadService:
                         "--audio",
                         "youtube-music",
                         "youtube",
+                        "--yt-dlp-args",
+                        "--retries 5 --fragment-retries 5",
                     ]
                     if normalize_audio:
                         modulo_args.extend(
@@ -448,9 +657,10 @@ class DownloadService:
                 total_faixas = 0
                 concluidas = 0
                 falhas_neste_item = 0
+                ultima_musica_buscada = ""
 
                 def _processar_linha_saida(linha: str):
-                    nonlocal total_faixas, concluidas, falhas_neste_item
+                    nonlocal total_faixas, concluidas, falhas_neste_item, ultima_musica_buscada
                     texto = linha.strip()
                     if not texto:
                         return
@@ -460,6 +670,10 @@ class DownloadService:
                         or "yt-dlp/wiki/EJS" in texto
                     ):
                         return
+
+                    # Captura "Artista - Música" antes da falha
+                    if ": Searching for song" in texto:
+                        ultima_musica_buscada = texto.split(": Searching for song")[0].strip()
 
                     log(texto)
 
@@ -510,11 +724,26 @@ class DownloadService:
                         or texto_lower.startswith("error:")
                     ):
                         falhas_neste_item += 1
+                        motivo_limpo = "Falha ao buscar/baixar áudio"
+                        if "audioprovidererror" in texto_lower:
+                            motivo_limpo = "AudioProviderError (YouTube/YT-DLP)"
+                        elif "lookuperror" in texto_lower:
+                            motivo_limpo = "Não encontrada no YouTube"
+
+                        # Extrai o ID do YouTube se existir na mensagem de erro
+                        id_yt_match = re.search(r"\[youtube\]\s+([A-Za-z0-9_-]{11})", texto)
+                        link_yt_direto = (
+                            f"https://www.youtube.com/watch?v={id_yt_match.group(1)}"
+                            if id_yt_match
+                            else target_url
+                        )
+                        nome_falha = ultima_musica_buscada if ultima_musica_buscada else texto
+
                         relatorio["falhas"].append(
                             {
-                                "nome": texto[:90],
-                                "motivo": "Falha ao buscar/baixar áudio",
-                                "url_origem": target_url,
+                                "nome": nome_falha,
+                                "motivo": motivo_limpo,
+                                "url_origem": link_yt_direto,
                             }
                         )
                         if total_faixas == 0:
@@ -526,7 +755,26 @@ class DownloadService:
                             f"{prefixo_fila}Processando: {concluidas} de {total_faixas}",
                         )
 
-                if getattr(sys, "frozen", False):
+                if modulo_nome == "yt_dlp" and ytdlp_externo:
+                    comando = [ytdlp_externo] + modulo_args
+                    self.processo = subprocess.Popen(
+                        comando,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        env=env,
+                        creationflags=creationflags,
+                    )
+                    if self.processo.stdout:
+                        for linha in iter(self.processo.stdout.readline, ""):
+                            _processar_linha_saida(linha)
+                        self.processo.stdout.close()
+                    self.processo.wait()
+                    return_code = self.processo.returncode
+                elif getattr(sys, "frozen", False):
                     return_code = _executar_modulo_empacotado(
                         modulo_nome, modulo_args, _processar_linha_saida
                     )
@@ -561,7 +809,6 @@ class DownloadService:
                     if concluidas == 0:
                         relatorio["puladas"] += 1
                         log("[PULADA] Faixa(s) já existente(s) na pasta de destino.")
-                        # Salva o ID no histórico local para pular instantaneamente nas próximas vezes
                         if id_match:
                             try:
                                 with open(archive_file, "a", encoding="utf-8") as af:

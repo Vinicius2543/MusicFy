@@ -7,3 +7,4 @@ pillow
 faster-whisper
 certifi
 winotify
+demucs

@@ -2,6 +2,13 @@ import os
 import threading
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import flet as ft
+from services.downloader import (
+    atualizar_ytdlp_externo,
+    baixar_ffmpeg_externo,
+    encontrar_ffmpeg,
+    exportar_falhas_txt,
+    resolver_pasta_segura,
+)
 from utils.config_manager import save_config
 
 SPOTIFY_GREEN = "#1DB954"
@@ -29,9 +36,12 @@ class DownloaderView:
 
         self.queue_items: list[dict] = []
         self.failed_urls_to_retry: list[str] = []
+        self.last_failures: list[dict] = []
 
     def build(self) -> ft.Column:
         t = self.themes[self._get_theme()]
+
+        pasta_inicial = resolver_pasta_segura(self.config.get("output_path"))
 
         self.url_input = ft.TextField(
             label="Link do Spotify ou YouTube",
@@ -58,7 +68,7 @@ class DownloaderView:
 
         self.path_input = ft.TextField(
             label="Pasta de Destino",
-            value=self.config.get("output_path"),
+            value=pasta_inicial,
             read_only=True,
             on_click=self._on_browse_click,
             prefix=ft.IconButton(
@@ -171,6 +181,13 @@ class DownloaderView:
             on_click=self._on_clear_queue,
         )
 
+        self.btn_update_engines = ft.TextButton(
+            content="Atualizar Motores",
+            icon=ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
+            tooltip="Baixar/atualizar yt-dlp.exe e verificar FFmpeg",
+            on_click=self._on_update_engines_click,
+        )
+
         self.progress_ring = ft.ProgressRing(
             visible=False,
             width=22,
@@ -204,6 +221,19 @@ class DownloaderView:
         )
         self.stat_falhas_text = ft.Text(
             "0 Falhas", size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.RED_400
+        )
+
+        self.btn_export_failed = ft.OutlinedButton(
+            content="Exportar Falhas (.txt)",
+            icon=ft.Icons.DESCRIPTION_OUTLINED,
+            visible=False,
+            style=ft.ButtonStyle(
+                color=t["text_primary"],
+                side=ft.BorderSide(1, t["text_muted"]),
+                padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+                shape=ft.RoundedRectangleBorder(radius=20),
+            ),
+            on_click=self._on_export_failed_click,
         )
 
         self.btn_retry_failed = ft.Button(
@@ -246,6 +276,7 @@ class DownloaderView:
                             ft.Text("•", color=t["text_muted"]),
                             self.stat_falhas_text,
                             ft.Container(expand=True),
+                            self.btn_export_failed,
                             self.btn_retry_failed,
                         ],
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -313,6 +344,7 @@ class DownloaderView:
                             self.btn_download,
                             self.btn_cancel,
                             self.btn_clear_queue,
+                            self.btn_update_engines,
                             self.progress_ring,
                             ft.Container(expand=True),
                             self.progress_status,
@@ -388,9 +420,19 @@ class DownloaderView:
         )
 
     async def _on_browse_click(self, e):
+        pasta_atual = self.path_input.value
+        pasta_segura = resolver_pasta_segura(pasta_atual)
+        if pasta_segura != pasta_atual:
+            self.path_input.value = pasta_segura
+            self._on_settings_changed()
+            self.atualizar_log_ui(
+                f"[AVISO] A pasta anterior não existe mais. Usando: {pasta_segura}"
+            )
+            self.page.update()
+
         pasta_escolhida = await self.folder_picker.get_directory_path(
             dialog_title="Selecione a pasta para salvar as músicas",
-            initial_directory=self.path_input.value,
+            initial_directory=pasta_segura,
         )
         if pasta_escolhida:
             self.path_input.value = pasta_escolhida
@@ -398,9 +440,51 @@ class DownloaderView:
             self.page.update()
 
     def _on_open_folder_click(self, e):
-        pasta = self.path_input.value
+        pasta = resolver_pasta_segura(self.path_input.value)
+        if pasta != self.path_input.value:
+            self.path_input.value = pasta
+            self._on_settings_changed()
+            self.page.update()
         if pasta and os.path.isdir(pasta) and os.name == "nt":
             os.startfile(pasta)
+
+    def _on_update_engines_click(self, e):
+        if self.download_service.is_running:
+            self.atualizar_log_ui("[AVISO] Aguarde o término do download atual.")
+            return
+
+        self.btn_update_engines.disabled = True
+        self.progress_ring.visible = True
+        self.page.update()
+
+        def _worker():
+            atualizar_ytdlp_externo(self.atualizar_log_ui)
+            if not encontrar_ffmpeg():
+                baixar_ffmpeg_externo(self.atualizar_log_ui)
+            else:
+                self.atualizar_log_ui("[MOTOR] FFmpeg já está instalado e pronto.")
+
+            def _done():
+                self.btn_update_engines.disabled = False
+                self.progress_ring.visible = False
+                self.page.update()
+
+            self.page.run_thread(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_export_failed_click(self, e):
+        if not self.last_failures:
+            return
+        try:
+            caminho_txt = exportar_falhas_txt(self.last_failures, self.path_input.value)
+            self.atualizar_log_ui(
+                f"[RELATÓRIO] Falhas exportadas com sucesso em: {caminho_txt}"
+            )
+            if os.name == "nt" and os.path.isfile(caminho_txt):
+                os.startfile(caminho_txt)
+        except Exception as err:
+            self.atualizar_log_ui(f"[ERRO] Falha ao exportar .txt: {err}")
 
     # ================= ALERTA DE MIX DO YOUTUBE =================
     def _contem_mix_youtube(self, url: str) -> bool:
@@ -618,12 +702,15 @@ class DownloaderView:
             self.btn_download.disabled = False
             self.btn_cancel.visible = False
             self.btn_cancel.disabled = False
+            self.btn_update_engines.disabled = False
             self.progress_ring.visible = False
 
             baixadas = relatorio.get("baixadas", 0)
             puladas = relatorio.get("puladas", 0)
             falhas = relatorio.get("falhas", [])
             cancelado = relatorio.get("cancelado", False)
+
+            self.last_failures = list(falhas)
 
             self.stat_baixadas_text.value = f"{baixadas} Baixada(s)"
             self.stat_puladas_text.value = f"{puladas} Pulada(s)"
@@ -660,15 +747,16 @@ class DownloaderView:
                     )
 
                 self.failures_list_column.visible = True
+                self.btn_export_failed.visible = True
                 self.btn_retry_failed.visible = len(self.failed_urls_to_retry) > 0
                 self.btn_retry_failed.content = (
                     f"Tentar Novamente ({len(self.failed_urls_to_retry)} link)"
                 )
             else:
                 self.failures_list_column.visible = False
+                self.btn_export_failed.visible = False
                 self.btn_retry_failed.visible = False
 
-            # Limpa automaticamente da fila os links concluídos após finalizar
             if not cancelado:
                 self.queue_items = [
                     item
@@ -722,6 +810,7 @@ class DownloaderView:
         self.btn_cancel.visible = True
         self.btn_cancel.disabled = False
         self.btn_clear_queue.visible = False
+        self.btn_update_engines.disabled = True
         self.progress_ring.visible = True
         self.progress_status.visible = True
         self.progress_status.color = SPOTIFY_GREEN

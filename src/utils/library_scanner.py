@@ -28,33 +28,84 @@ YOUTUBE_GENERIC_CATEGORIES = {
     "",
 }
 
+# Macro-gêneros padronizados para evitar dezenas de playlists quase iguais
 GENRE_NORMALIZATION_MAP = {
+    # Eletrônica
     "dance": "Eletrônica",
     "electronic": "Eletrônica",
+    "electronica": "Eletrônica",
     "dance/electronic": "Eletrônica",
     "house": "Eletrônica",
+    "deep house": "Eletrônica",
     "techno": "Eletrônica",
     "dubstep": "Eletrônica",
+    "bass": "Eletrônica",
+    "future bass": "Eletrônica",
+    "drum & bass": "Eletrônica",
+    "trance": "Eletrônica",
+    "edm": "Eletrônica",
+    "phonk": "Eletrônica",
+    "lo-fi": "Eletrônica",
+    "lofi": "Eletrônica",
+    # Trap / Rap
     "hip-hop/rap": "Trap / Rap",
     "hip hop/rap": "Trap / Rap",
     "hip-hop": "Trap / Rap",
     "hip hop": "Trap / Rap",
     "rap": "Trap / Rap",
     "trap": "Trap / Rap",
+    "alternative rap": "Trap / Rap",
+    "drill": "Trap / Rap",
+    # Gospel
     "christian & gospel": "Gospel",
     "christian": "Gospel",
+    "christian pop": "Gospel",
+    "christian rock": "Gospel",
     "gospel": "Gospel",
+    "worship": "Gospel",
+    # Funk
     "baile funk": "Funk",
     "funk": "Funk",
+    "funk / remix": "Funk",
     "funk carioca": "Funk",
+    "brazilian funk": "Funk",
+    "mandelao": "Funk",
+    "mandelão": "Funk",
+    # Brasileiras
     "brazilian": "MPB / Brasileira",
     "mpb": "MPB / Brasileira",
+    "forró": "Forró / Piseiro",
+    "forro": "Forró / Piseiro",
+    "piseiro": "Forró / Piseiro",
     "sertanejo": "Sertanejo",
+    "arrocha": "Sertanejo",
     "pagode": "Pagode / Samba",
     "samba": "Pagode / Samba",
+    # Rock / Alternativo
     "alternative": "Rock / Alternativo",
-    "rock": "Rock",
+    "indie": "Rock / Alternativo",
+    "indie pop": "Rock / Alternativo",
+    "indie rock": "Rock / Alternativo",
+    "alt-rock": "Rock / Alternativo",
+    "rock": "Rock / Alternativo",
+    "hard rock": "Rock / Alternativo",
+    "metal": "Rock / Alternativo",
+    "punk": "Rock / Alternativo",
+    # Pop
     "pop": "Pop",
+    "k-pop": "Pop",
+    "j-pop": "Pop",
+    "synth-pop": "Pop",
+    "dream pop": "Pop",
+    "r&b/soul": "R&B / Soul",
+    "r&b": "R&B / Soul",
+    "soul": "R&B / Soul",
+    # Outros comuns
+    "anime": "Anime / Trilhas",
+    "soundtrack": "Anime / Trilhas",
+    "folk": "Folk / Acústico",
+    "children's music": "Outros",
+    "childrens music": "Outros",
 }
 
 LOCAL_GENRE_FALLBACK = {
@@ -64,10 +115,10 @@ LOCAL_GENRE_FALLBACK = {
         "kayblack", "vulgo fk", "djonga", "bk", "baco", "l7nnon", "filipe ret",
         "hariel", "ryan sp", "travis scott", "drake", "kendrick", "future",
     ],
-    "Funk / Remix": [
+    "Funk": [
         "funk", "baile", "mandelão", "mandelao", "mtg", "jeito bandido",
         "anitta", "ludmilla", "kevinho", "livinho", "pedrin", "dennis dj",
-        "pedro sampaio", "mc ", " dj", "dj ", " x ",
+        "pedro sampaio", "mc ",
     ],
     "Gospel": [
         "gospel", "worship", "louvor", "adoração", "adoracao", "fernandinho",
@@ -82,23 +133,30 @@ LOCAL_GENRE_FALLBACK = {
     "Pop": [
         "pop", "taylor swift", "dua lipa", "the weeknd", "ariana grande",
         "justin bieber", "bruno mars", "billie eilish", "coldplay", "jão",
+        "sub urban",
     ],
-    "Rock": [
-        "rock", "metal", "punk", "linkin park", "nirvana", "metallica",
+    "Rock / Alternativo": [
+        "rock", "metal", "punk", "indie", "linkin park", "nirvana", "metallica",
         "queen", "arctic monkeys", "imagine dragons", "charlie brown jr",
     ],
     "Eletrônica": [
         "electronic", "eletronica", "eletrônica", "edm", "house", "techno",
-        "lofi", "lo-fi", "phonk", "remix", "alok", "vintage culture", "kvsh",
+        "lofi", "lo-fi", "phonk", "alok", "vintage culture", "kvsh",
         "marshmello", "david guetta", "calvin harris", "alan walker", "skrillex",
     ],
 }
 
 
 def normalizar_nome_genero(genero_raw: str) -> str:
-    """Padroniza e traduz nomes de gêneros internacionais para categorias em português."""
+    """Padroniza e agrupa nomes de gêneros em macro-categorias consistentes em português."""
     chave = genero_raw.strip().lower()
-    return GENRE_NORMALIZATION_MAP.get(chave, genero_raw.strip().title())
+    if chave in GENRE_NORMALIZATION_MAP:
+        return GENRE_NORMALIZATION_MAP[chave]
+    # Checagem parcial para subgêneros compostos (ex: "Brazilian Trap", "Dark Pop")
+    for padrao, macro in GENRE_NORMALIZATION_MAP.items():
+        if padrao in chave:
+            return macro
+    return "Outros"
 
 
 def _classificar_fallback_local(titulo: str, artista: str) -> str:
@@ -111,7 +169,6 @@ def _classificar_fallback_local(titulo: str, artista: str) -> str:
 
 def consultar_genero_online(titulo: str, artista: str) -> str | None:
     """Consulta a iTunes Search API (pública e gratuita) para obter o gênero oficial."""
-    hashtags = re.findall(r"#([a-zA-Z0-9_]+)", titulo)
     titulo_limpo = re.sub(r"#\S+", "", titulo)
     titulo_limpo = re.sub(
         r"\b(official|video|audio|lyrics|letra|clipe|oficial|previa|prévia|shorts|hd|4k)\b",
@@ -131,8 +188,6 @@ def consultar_genero_online(titulo: str, artista: str) -> str | None:
     consultas = []
     if artista_limpo and titulo_limpo:
         consultas.append(f"{artista_limpo} {titulo_limpo}")
-    if hashtags:
-        consultas.append(hashtags[0])
     if artista_limpo:
         consultas.append(artista_limpo)
     if titulo_limpo:
@@ -141,7 +196,7 @@ def consultar_genero_online(titulo: str, artista: str) -> str | None:
     for termo in consultas:
         try:
             url = f"https://itunes.apple.com/search?term={quote(termo)}&entity=song&limit=1"
-            req = Request(url, headers={"User-Agent": "MusicFy/1.0"})
+            req = Request(url, headers={"User-Agent": "MusicFy/1.1"})
             with urlopen(req, timeout=4) as resp:
                 dados = json.loads(resp.read().decode("utf-8"))
             results = dados.get("results", [])
@@ -178,15 +233,15 @@ def enriquecer_generos_biblioteca(tracks: list[dict]) -> list[dict]:
     """Identifica via API online (com fallback local) e grava permanentemente no arquivo."""
     for tr in tracks:
         genero_atual = (tr.get("genre") or "").strip()
-        # Se já tiver um gênero em inglês salvo antes (ex: 'Dance'), normaliza na hora
-        if genero_atual.lower() in GENRE_NORMALIZATION_MAP:
+        if genero_atual and genero_atual != "Outros":
             normalizado = normalizar_nome_genero(genero_atual)
-            tr["genre"] = normalizado
-            gravar_genero_no_arquivo(tr["path"], normalizado)
-            continue
+            if normalizado != genero_atual:
+                tr["genre"] = normalizado
+                gravar_genero_no_arquivo(tr["path"], normalizado)
+                continue
 
         descoberto = consultar_genero_online(tr["title"], tr["artist"])
-        if not descoberto:
+        if not descoberto or descoberto == "Outros":
             descoberto = _classificar_fallback_local(tr["title"], tr["artist"])
         if descoberto and descoberto != "Outros":
             tr["genre"] = descoberto
@@ -326,6 +381,7 @@ def parse_lrc_file(lrc_path: str) -> list[tuple[int, str]]:
 
     linhas_lrc.sort(key=lambda x: x[0])
     return linhas_lrc
+
 
 def atualizar_metadados_arquivo(
     file_path: str,

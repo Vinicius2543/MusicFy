@@ -10,6 +10,7 @@ _model_lock = threading.Lock()
 
 
 def _formatar_timestamp_lrc(segundos: float) -> str:
+    segundos = max(0.0, float(segundos))
     mins = int(segundos // 60)
     secs = segundos % 60
     return f"[{mins:02d}:{secs:05.2f}]"
@@ -113,31 +114,147 @@ def _converter_para_wav_16k(audio_path: str) -> str | None:
     return None
 
 
+def _separar_vocais_demucs(audio_path: str, status_callback=None) -> tuple[str | None, str | None]:
+    """
+    Se o Demucs estiver instalado, separa apenas a faixa de voz (vocals.wav).
+    Retorna (caminho_vocals, temp_dir_para_limpar). Se não estiver disponível, retorna (None, None).
+    """
+    if shutil.which("demucs") is None:
+        return None, None
+
+    temp_dir = tempfile.mkdtemp(prefix="musicfy_demucs_")
+    try:
+        if status_callback:
+            status_callback("Isolando voz da batida (Demucs)...")
+
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        cmd = [
+            "demucs",
+            "--two-stems=vocals",
+            "-n",
+            "htdemucs",
+            "-o",
+            temp_dir,
+            audio_path,
+        ]
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0:
+            for root, _, files in os.walk(temp_dir):
+                for f in files:
+                    if f.lower() == "vocals.wav":
+                        return os.path.join(root, f), temp_dir
+    except Exception:
+        pass
+
+    shutil.rmtree(temp_dir, ignore_errors=True)
+    return None, None
+
+
+def _limpar_texto_linha(texto: str) -> str:
+    # Remove anotações entre colchetes/parênteses como [Música], (risos)
+    texto = re.sub(r"\[.*?\]|\(.*?\)", "", texto)
+    texto = re.sub(r"\s+", " ", texto).strip()
+    return texto
+
+
 def _eh_alucinacao_whisper(texto: str) -> bool:
     limpo = re.sub(r"[^\w\s]", "", texto.lower()).strip()
-    padroes_proibidos = (
+    if not limpo:
+        return True
+
+    padroes_exatos = {
+        "musica",
+        "música",
+        "music",
+        "instrumental",
+        "solo",
+        "aplausos",
+        "risos",
+    }
+    if limpo in padroes_exatos:
+        return True
+
+    padroes_contidos = (
         "o que você está fazendo",
         "o que voce esta fazendo",
         "o que você está tentando fazer",
         "o que voce esta tentando fazer",
         "obrigado por assistir",
+        "obrigada por assistir",
         "legendas pela comunidade",
+        "legendado por",
         "inscreva se no canal",
-        "música",
-        "musica",
-        "music",
+        "deixe seu like",
+        "thanks for watching",
+        "subtitles by",
     )
-    return limpo in padroes_proibidos or any(p in limpo for p in padroes_proibidos[:6])
+    return any(p in limpo for p in padroes_contidos)
+
+
+def _dividir_segmento_em_linhas(seg, max_chars: int = 58, max_palavras: int = 10) -> list[tuple[float, str]]:
+    """
+    Usa word_timestamps quando disponíveis para quebrar frases longas
+    em linhas curtas com o timestamp exato da primeira palavra de cada linha.
+    """
+    words = getattr(seg, "words", None)
+    if not words:
+        texto = _limpar_texto_linha(seg.text or "")
+        return [(float(seg.start), texto)] if texto else []
+
+    linhas: list[tuple[float, str]] = []
+    buf_palavras: list[str] = []
+    buf_inicio: float | None = None
+
+    for w in words:
+        token = (getattr(w, "word", "") or "").strip()
+        if not token:
+            continue
+        if buf_inicio is None:
+            buf_inicio = float(getattr(w, "start", seg.start))
+
+        texto_candidato = " ".join(buf_palavras + [token])
+        quebrou_tamanho = (
+            len(buf_palavras) >= max_palavras or len(texto_candidato) > max_chars
+        )
+        terminou_pontuacao = token.endswith((".", "!", "?", ";"))
+
+        if quebrou_tamanho and buf_palavras:
+            linha_limpa = _limpar_texto_linha(" ".join(buf_palavras))
+            if linha_limpa:
+                linhas.append((buf_inicio, linha_limpa))
+            buf_palavras = [token]
+            buf_inicio = float(getattr(w, "start", seg.start))
+        else:
+            buf_palavras.append(token)
+            if terminou_pontuacao and len(buf_palavras) >= 4:
+                linha_limpa = _limpar_texto_linha(" ".join(buf_palavras))
+                if linha_limpa:
+                    linhas.append((buf_inicio, linha_limpa))
+                buf_palavras = []
+                buf_inicio = None
+
+    if buf_palavras and buf_inicio is not None:
+        linha_limpa = _limpar_texto_linha(" ".join(buf_palavras))
+        if linha_limpa:
+            linhas.append((buf_inicio, linha_limpa))
+
+    return linhas
 
 
 def gerar_lrc_com_whisper(
     audio_path: str,
     model_size: str = "small",
     status_callback=None,
+    use_demucs: bool = False,
 ) -> tuple[bool, str]:
     """
-    Transcreve a música diretamente usando faster-whisper ('small' ou 'large-v3')
-    com proteção anti-alucinação.
+    Transcreve a música usando faster-whisper ('small' ou 'large-v3')
+    com separação vocal opcional (Demucs), word_timestamps e proteção anti-alucinação.
     """
     if not audio_path or not os.path.exists(audio_path):
         return False, "Arquivo de áudio não encontrado."
@@ -151,6 +268,7 @@ def gerar_lrc_com_whisper(
         )
 
     temp_wav = None
+    demucs_dir = None
     try:
         with _model_lock:
             if model_size not in _whisper_models:
@@ -165,49 +283,64 @@ def gerar_lrc_com_whisper(
                 )
             model = _whisper_models[model_size]
 
-        if status_callback:
-            status_callback("Preparando áudio...")
+        # Tenta isolar a voz com Demucs apenas se o usuário ativou a opção
+        vocals_path, demucs_dir = None, None
+        if use_demucs:
+            vocals_path, demucs_dir = _separar_vocais_demucs(
+                audio_path, status_callback=status_callback
+            )
+        fonte_audio = vocals_path if vocals_path else audio_path
 
-        temp_wav = _converter_para_wav_16k(audio_path)
-        alvo_audio = temp_wav if temp_wav else audio_path
+        if status_callback:
+            status_callback("Preparando áudio (16kHz mono)...")
+
+        temp_wav = _converter_para_wav_16k(fonte_audio)
+        alvo_audio = temp_wav if temp_wav else fonte_audio
 
         if status_callback:
-            status_callback(f"Transcrevendo letra ({model_size})...")
+            status_callback(f"Transcrevendo e sincronizando letra ({model_size})...")
 
         segments, _ = model.transcribe(
             alvo_audio,
             beam_size=5,
-            vad_filter=False,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={
+                "min_silence_duration_ms": 400,
+                "speech_pad_ms": 250,
+            },
             condition_on_previous_text=False,
-            repetition_penalty=1.2,
+            repetition_penalty=1.15,
             no_repeat_ngram_size=3,
-            temperature=(0.0, 0.2, 0.4, 0.6),
+            temperature=(0.0, 0.2, 0.4),
             compression_ratio_threshold=2.2,
-            no_speech_threshold=0.8,
+            no_speech_threshold=0.75,
         )
 
-        linhas_lrc = []
+        entradas: list[tuple[float, str]] = []
         ultimo_texto = ""
         repeticoes = 0
 
         for seg in segments:
-            texto = (seg.text or "").strip()
-            if not texto or _eh_alucinacao_whisper(texto):
-                continue
-
-            if texto.lower() == ultimo_texto.lower():
-                repeticoes += 1
-                if repeticoes >= 2:
+            for ts_seg, texto in _dividir_segmento_em_linhas(seg):
+                if not texto or _eh_alucinacao_whisper(texto):
                     continue
-            else:
-                ultimo_texto = texto
-                repeticoes = 0
 
-            ts = _formatar_timestamp_lrc(seg.start)
-            linhas_lrc.append(f"{ts} {texto}")
+                if texto.lower() == ultimo_texto.lower():
+                    repeticoes += 1
+                    if repeticoes >= 2:
+                        continue
+                else:
+                    ultimo_texto = texto
+                    repeticoes = 0
 
-        if not linhas_lrc:
+                entradas.append((ts_seg, texto))
+
+        if not entradas:
             return False, "Não foi possível reconhecer vocais claros nesta música."
+
+        entradas.sort(key=lambda x: x[0])
+        linhas_lrc = [f"{_formatar_timestamp_lrc(ts)} {txt}" for ts, txt in entradas]
 
         lrc_path = os.path.splitext(audio_path)[0] + ".lrc"
         with open(lrc_path, "w", encoding="utf-8") as f:
@@ -223,3 +356,5 @@ def gerar_lrc_com_whisper(
                 os.remove(temp_wav)
             except OSError:
                 pass
+        if demucs_dir and os.path.isdir(demucs_dir):
+            shutil.rmtree(demucs_dir, ignore_errors=True)

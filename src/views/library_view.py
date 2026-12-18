@@ -46,6 +46,7 @@ class LibraryView:
         themes: dict,
         get_theme_fn,
         get_output_path_fn,
+        smtc_service=None,
     ):
         self.page = page
         self.audio_player = audio_player
@@ -54,6 +55,7 @@ class LibraryView:
         self.themes = themes
         self._get_theme = get_theme_fn
         self._get_output_path = get_output_path_fn
+        self.smtc = smtc_service
 
         self.all_tracks: list[dict] = []
         self.visible_tracks: list[dict] = []
@@ -72,12 +74,19 @@ class LibraryView:
         self.pending_seek_ms = int(self.config.get("last_track_pos_ms", 0))
         self.repeat_mode = self.config.get("repeat_mode", "off")
         self.shuffle_enabled = bool(self.config.get("shuffle_enabled", False))
+        self._play_history: list[str] = []
+        self._forward_history: list[str] = []
         self.volume_level = float(self.config.get("player_volume", 1.0))
         self.is_muted = self.volume_level == 0
         self._is_seeking = False
         self._last_ui_tick = 0.0
         self._last_pos_save_tick = 0.0
         self._session_restored = False
+
+        # Dimensões dos sliders customizados sem foco
+        self._progress_bar_width = 360.0
+        self._progress_pct = 0.0
+        self._volume_bar_width = 100.0
 
         # Sleep Timer
         self.sleep_deadline: float | None = None
@@ -97,6 +106,60 @@ class LibraryView:
         self.audio_player.on_state_change = self._on_audio_state_change
         self.page.on_keyboard_event = self._on_keyboard_shortcut
 
+    def _sem_foco(
+        self,
+        widget: ft.Container,
+        on_click,
+        tooltip: str | None = None,
+        disabled: bool = False,
+    ):
+        """Envolve o widget em GestureDetector para não entrar no ciclo de foco do teclado."""
+        if tooltip:
+            widget.tooltip = tooltip
+        return ft.GestureDetector(
+            mouse_cursor=ft.MouseCursor.BASIC if disabled else ft.MouseCursor.CLICK,
+            on_tap=None if disabled else on_click,
+            content=widget,
+        )
+
+    def _make_pill_button(
+        self,
+        label: str,
+        icon,
+        bgcolor: str,
+        color: str,
+        on_click,
+        tooltip: str | None = None,
+        visible: bool = True,
+    ):
+        """Cria um botão arredondado usando Container + GestureDetector (0% foco de teclado)."""
+        ico = ft.Icon(icon, color=color, size=16)
+        txt = ft.Text(label, color=color, size=13, weight=ft.FontWeight.BOLD)
+        box = ft.Container(
+            bgcolor=bgcolor,
+            padding=ft.Padding.symmetric(horizontal=16, vertical=9),
+            border_radius=20,
+            content=ft.Row(
+                controls=[ico, txt],
+                spacing=6,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+        gd = self._sem_foco(box, on_click=on_click, tooltip=tooltip)
+        gd.visible = visible
+        return gd, box, ico, txt
+
+    def _set_player_controls_disabled(self, disabled: bool):
+        for gd, handler in (
+            (self.btn_play_pause, self._on_play_pause_click),
+            (self.btn_prev_track, self._on_prev_track_click),
+            (self.btn_next_track, self._on_next_track_click),
+        ):
+            gd.on_tap = None if disabled else handler
+            gd.mouse_cursor = ft.MouseCursor.BASIC if disabled else ft.MouseCursor.CLICK
+            gd.content.opacity = 0.45 if disabled else 1.0
+
     def _open_modal(self, dialog: ft.AlertDialog):
         self._modal_open = True
         dialog.on_dismiss = lambda _: setattr(self, "_modal_open", False)
@@ -106,6 +169,97 @@ class LibraryView:
         self._modal_open = False
         self.page.pop_dialog()
 
+    # ================= SLIDERS CUSTOMIZADOS (SEM FOCO) =================
+    def _update_progress_visual(self, pct: float):
+        self._progress_pct = max(0.0, min(100.0, float(pct)))
+        w = max(0.0, min(self._progress_bar_width, (self._progress_pct / 100.0) * self._progress_bar_width))
+        self.progress_fill.width = w
+        self.progress_thumb.left = max(0.0, min(self._progress_bar_width - 12.0, w - 6.0))
+
+    def _update_volume_visual(self, level: float):
+        lvl = max(0.0, min(1.0, float(level)))
+        w = lvl * self._volume_bar_width
+        self.volume_fill.width = w
+        self.volume_thumb.left = max(0.0, min(self._volume_bar_width - 12.0, w - 6.0))
+
+    def _calc_progress_pct_from_event(self, e) -> float:
+        x = getattr(e, "local_x", None)
+        if x is None:
+            pos = getattr(e, "local_position", None)
+            x = getattr(pos, "x", 0.0) if pos else 0.0
+        return max(0.0, min(100.0, (float(x) / self._progress_bar_width) * 100.0))
+
+    def _on_progress_tap(self, e):
+        if not self.current_playing_track or self.current_duration_ms <= 0:
+            return
+        pct = self._calc_progress_pct_from_event(e)
+        self._update_progress_visual(pct)
+        self.page.run_task(self._seek_to_pct, pct)
+
+    def _on_progress_drag_start(self, e):
+        self._is_seeking = True
+
+    def _on_progress_drag_update(self, e):
+        if not self.current_playing_track or self.current_duration_ms <= 0:
+            return
+        pct = self._calc_progress_pct_from_event(e)
+        self._update_progress_visual(pct)
+        pos_ms = int((pct / 100.0) * self.current_duration_ms)
+        cur_s = pos_ms // 1000
+        tot_s = self.current_duration_ms // 1000
+        self.player_time_text.value = (
+            f"{cur_s // 60:02d}:{cur_s % 60:02d} / {tot_s // 60:02d}:{tot_s % 60:02d}"
+        )
+        self.progress_bar_stack.update()
+        self.player_time_text.update()
+
+    def _on_progress_drag_end(self, e):
+        self._is_seeking = False
+        if not self.current_playing_track or self.current_duration_ms <= 0:
+            return
+        self.page.run_task(self._seek_to_pct, self._progress_pct)
+
+    async def _seek_to_pct(self, pct: float):
+        try:
+            if self.current_duration_ms > 0:
+                pos_ms = int((pct / 100.0) * self.current_duration_ms)
+                self.current_position_ms = pos_ms
+                self.pending_seek_ms = pos_ms if not self.is_playing else 0
+                self._last_ui_tick = 0.0
+
+                cur_s = pos_ms // 1000
+                tot_s = self.current_duration_ms // 1000
+                self.player_time_text.value = (
+                    f"{cur_s // 60:02d}:{cur_s % 60:02d} / {tot_s // 60:02d}:{tot_s % 60:02d}"
+                )
+                save_config({"last_track_pos_ms": pos_ms})
+
+                if self.is_playing:
+                    await self.audio_player.seek(ft.Duration(milliseconds=pos_ms))
+
+                self.page.update()
+        except RuntimeError:
+            pass
+
+    def _calc_volume_from_event(self, e) -> float:
+        x = getattr(e, "local_x", None)
+        if x is None:
+            pos = getattr(e, "local_position", None)
+            x = getattr(pos, "x", 0.0) if pos else 0.0
+        return round(max(0.0, min(1.0, float(x) / self._volume_bar_width)), 2)
+
+    def _apply_volume_from_event(self, e):
+        self.volume_level = self._calc_volume_from_event(e)
+        self.is_muted = self.volume_level == 0
+        self.audio_player.volume = self.volume_level
+        self.icon_mute.icon = (
+            ft.Icons.VOLUME_OFF_ROUNDED if self.is_muted else ft.Icons.VOLUME_UP_ROUNDED
+        )
+        self._update_volume_visual(self.volume_level)
+        save_config({"player_volume": self.volume_level})
+        self.page.update()
+
+    # ================= BUILD =================
     def build(self) -> ft.Column:
         t = self.themes[self._get_theme()]
 
@@ -118,81 +272,137 @@ class LibraryView:
             border_color=ft.Colors.TRANSPARENT,
             focused_border_color=SPOTIFY_GREEN,
             border_radius=10,
+            autofocus=False,
             on_change=self._on_search_library,
             expand=True,
         )
 
-        self.btn_manage_playlist_tracks = ft.Button(
-            content="Adicionar Músicas",
-            icon=ft.Icons.ADD_ROUNDED,
+        # Botões do topo 100% sem foco de teclado (GestureDetector)
+        (
+            self.btn_manage_playlist_tracks,
+            self._box_manage_pl,
+            self._ico_manage_pl,
+            self._txt_manage_pl,
+        ) = self._make_pill_button(
+            "Adicionar Músicas",
+            ft.Icons.ADD_ROUNDED,
+            SPOTIFY_GREEN,
+            "#000000",
+            self._on_open_bulk_add_dialog,
             visible=False,
-            style=ft.ButtonStyle(
-                bgcolor=SPOTIFY_GREEN,
-                color="#000000",
-                shape=ft.RoundedRectangleBorder(radius=20),
-            ),
-            on_click=self._on_open_bulk_add_dialog,
         )
 
-        self.btn_export_playlist = ft.Button(
-            content="Exportar Pasta",
-            icon=ft.Icons.DRIVE_FILE_MOVE_ROUNDED,
+        (
+            self.btn_auto_genre,
+            self._box_auto_genre,
+            self._ico_auto_genre,
+            self._txt_auto_genre,
+        ) = self._make_pill_button(
+            "Auto-Playlists por Gênero",
+            ft.Icons.AUTO_AWESOME_ROUNDED,
+            SPOTIFY_GREEN,
+            "#000000",
+            self._on_auto_generate_genres,
+        )
+
+        (
+            self.btn_new_playlist,
+            self._box_new_playlist,
+            self._ico_new_playlist,
+            self._txt_new_playlist,
+        ) = self._make_pill_button(
+            "Nova Playlist",
+            ft.Icons.PLAYLIST_ADD_ROUNDED,
+            t["nav_inactive"],
+            t["text_primary"],
+            self._on_open_new_playlist_dialog,
+        )
+
+        (
+            self.btn_export_playlist,
+            self._box_export_playlist,
+            self._ico_export_playlist,
+            self._txt_export_playlist,
+        ) = self._make_pill_button(
+            "Exportar Pasta",
+            ft.Icons.DRIVE_FILE_MOVE_ROUNDED,
+            t["nav_inactive"],
+            t["text_primary"],
+            self._on_export_current_view,
             tooltip="Copiar músicas desta visualização/playlist numeradas para uma pasta ou pendrive",
-            style=ft.ButtonStyle(
-                bgcolor=t["nav_inactive"],
-                color=t["text_primary"],
-                padding=ft.Padding.symmetric(horizontal=18, vertical=10),
-                shape=ft.RoundedRectangleBorder(radius=20),
-                text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
-            ),
-            on_click=self._on_export_current_view,
-        )
-
-        self.btn_new_playlist = ft.Button(
-            content="Nova Playlist",
-            icon=ft.Icons.PLAYLIST_ADD_ROUNDED,
-            style=ft.ButtonStyle(
-                bgcolor=t["nav_inactive"],
-                color=t["text_primary"],
-                padding=ft.Padding.symmetric(horizontal=18, vertical=10),
-                shape=ft.RoundedRectangleBorder(radius=20),
-                text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
-            ),
-            on_click=self._on_open_new_playlist_dialog,
-        )
-
-        self.btn_auto_genre = ft.Button(
-            content="Auto-Playlists por Gênero",
-            icon=ft.Icons.AUTO_AWESOME_ROUNDED,
-            style=ft.ButtonStyle(
-                bgcolor=SPOTIFY_GREEN,
-                color="#000000",
-                shape=ft.RoundedRectangleBorder(radius=20),
-            ),
-            on_click=self._on_auto_generate_genres,
         )
 
         self.library_count_text = ft.Text(
             "0 músicas", size=12, color=t["text_muted"], weight=ft.FontWeight.W_600
         )
 
-        self.btn_refresh_library = ft.IconButton(
-            icon=ft.Icons.REFRESH_ROUNDED,
-            icon_color=SPOTIFY_GREEN,
+        self.icon_refresh_library = ft.Icon(
+            ft.Icons.REFRESH_ROUNDED, color=SPOTIFY_GREEN, size=22
+        )
+        self.btn_refresh_library = self._sem_foco(
+            ft.Container(content=self.icon_refresh_library, padding=8, border_radius=20),
+            on_click=lambda _: self.refresh_library(force=True),
             tooltip="Atualizar músicas da pasta",
-            on_click=lambda _: self.refresh_library(),
         )
 
-        self.playlist_chips_row = ft.Row(
+        # ListView horizontal com padding inferior para a scrollbar ficar abaixo dos chips
+        self.playlist_chips_row = ft.ListView(
+            horizontal=True,
             spacing=8,
-            scroll=ft.ScrollMode.AUTO,
+            height=50,
+            padding=ft.Padding.only(bottom=14),
         )
 
         self.tracks_list_view = ft.ListView(
             spacing=6,
             expand=True,
+            item_extent=64,
         )
 
+        self.btn_edit_current_lrc = self._sem_foco(
+            ft.Container(
+                content=ft.Icon(
+                    ft.Icons.EDIT_NOTE_ROUNDED, size=18, color=SPOTIFY_GREEN
+                ),
+                padding=6,
+                border_radius=16,
+            ),
+            on_click=lambda _: self._open_edit_lrc_dialog(self.current_playing_track),
+            tooltip="Editar letra (.lrc)",
+        )
+        self.btn_edit_current_lrc.visible = False
+
+        self.btn_delete_current_lrc = self._sem_foco(
+            ft.Container(
+                content=ft.Icon(
+                    ft.Icons.DELETE_OUTLINE_ROUNDED, size=17, color=ft.Colors.RED_400
+                ),
+                padding=6,
+                border_radius=16,
+            ),
+            on_click=lambda _: self._confirm_delete_lrc(self.current_playing_track),
+            tooltip="Excluir letra (.lrc)",
+        )
+        self.btn_delete_current_lrc.visible = False
+
+        self.btn_delete_current_lrc = self._sem_foco(
+            ft.Container(
+                content=ft.Icon(
+                    ft.Icons.DELETE_OUTLINE_ROUNDED, size=17, color=ft.Colors.RED_400
+                ),
+                padding=6,
+                border_radius=16,
+                visible=False,
+            ),
+            on_click=lambda _: self._confirm_delete_lrc(self.current_playing_track),
+            tooltip="Excluir letra (.lrc)",
+        )
+
+        self.lyrics_list_view = ft.ListView(
+            spacing=8,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
         self.btn_edit_current_lrc = ft.IconButton(
             icon=ft.Icons.EDIT_NOTE_ROUNDED,
             icon_size=18,
@@ -211,10 +421,12 @@ class LibraryView:
             on_click=lambda _: self._confirm_delete_lrc(self.current_playing_track),
         )
 
-        self.lyrics_list_view = ft.ListView(
+        self.lyrics_list_view = ft.Column(
             spacing=8,
+            scroll=ft.ScrollMode.AUTO,
             expand=True,
         )
+
         self.lyrics_panel = ft.Container(
             bgcolor=t["chip_bg"],
             padding=14,
@@ -233,12 +445,14 @@ class LibraryView:
                             ft.IconButton(
                                 icon=ft.Icons.CLOSE_ROUNDED,
                                 icon_size=16,
+                                tooltip="Fechar letra",
                                 on_click=self._toggle_lyrics_panel,
                             ),
                         ],
                         spacing=2,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
+                    ft.Divider(height=1, color=t["terminal_border"]),
                     self.lyrics_list_view,
                 ],
                 spacing=8,
@@ -284,59 +498,117 @@ class LibraryView:
             overflow=ft.TextOverflow.ELLIPSIS,
         )
 
-        self.btn_shuffle = ft.IconButton(
-            icon=ft.Icons.SHUFFLE_ROUNDED,
-            icon_color=SPOTIFY_GREEN if self.shuffle_enabled else t["text_muted"],
-            icon_size=20,
-            tooltip="Ordem Aleatória (Atalho: S)",
-            on_click=self._on_toggle_shuffle,
+        # Botões do Mini Player sem foco de teclado (somente mouse)
+        self.icon_shuffle = ft.Icon(
+            ft.Icons.SHUFFLE_ROUNDED,
+            color=SPOTIFY_GREEN if self.shuffle_enabled else t["text_muted"],
+            size=20,
         )
-        self.btn_prev_track = ft.IconButton(
-            icon=ft.Icons.SKIP_PREVIOUS_ROUNDED,
-            icon_color=t["text_primary"],
-            icon_size=26,
+        self.btn_shuffle = self._sem_foco(
+            ft.Container(content=self.icon_shuffle, padding=8, border_radius=20),
+            on_click=self._on_toggle_shuffle,
+            tooltip="Ordem Aleatória (Atalho: S)",
+        )
+
+        self.icon_prev_track = ft.Icon(
+            ft.Icons.SKIP_PREVIOUS_ROUNDED,
+            color=t["text_primary"],
+            size=26,
+        )
+        self.btn_prev_track = self._sem_foco(
+            ft.Container(
+                content=self.icon_prev_track,
+                padding=6,
+                border_radius=20,
+                opacity=0.45,
+            ),
+            on_click=self._on_prev_track_click,
             tooltip="Faixa anterior (Atalho: ←)",
             disabled=True,
-            on_click=self._on_prev_track_click,
         )
-        self.btn_play_pause = ft.IconButton(
-            icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
-            icon_color=SPOTIFY_GREEN,
-            icon_size=40,
+
+        self.icon_play_pause = ft.Icon(
+            ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
+            color=SPOTIFY_GREEN,
+            size=40,
+        )
+        self.btn_play_pause = self._sem_foco(
+            ft.Container(
+                content=self.icon_play_pause,
+                padding=4,
+                border_radius=24,
+                opacity=0.45,
+            ),
+            on_click=self._on_play_pause_click,
             tooltip="Reproduzir / Pausar (Atalho: Espaço)",
             disabled=True,
-            on_click=self._on_play_pause_click,
         )
-        self.btn_next_track = ft.IconButton(
-            icon=ft.Icons.SKIP_NEXT_ROUNDED,
-            icon_color=t["text_primary"],
-            icon_size=26,
+
+        self.icon_next_track = ft.Icon(
+            ft.Icons.SKIP_NEXT_ROUNDED,
+            color=t["text_primary"],
+            size=26,
+        )
+        self.btn_next_track = self._sem_foco(
+            ft.Container(
+                content=self.icon_next_track,
+                padding=6,
+                border_radius=20,
+                opacity=0.45,
+            ),
+            on_click=self._on_next_track_click,
             tooltip="Próxima faixa (Atalho: →)",
             disabled=True,
-            on_click=self._on_next_track_click,
         )
 
         rep_icon = (
             ft.Icons.REPEAT_ONE_ROUNDED if self.repeat_mode == "one" else ft.Icons.REPEAT_ROUNDED
         )
         rep_color = SPOTIFY_GREEN if self.repeat_mode != "off" else t["text_muted"]
-        self.btn_repeat = ft.IconButton(
-            icon=rep_icon,
-            icon_color=rep_color,
-            icon_size=20,
-            tooltip="Repetir (Atalho: R)",
+        self.icon_repeat = ft.Icon(rep_icon, color=rep_color, size=20)
+        self.btn_repeat = self._sem_foco(
+            ft.Container(content=self.icon_repeat, padding=8, border_radius=20),
             on_click=self._on_toggle_repeat,
+            tooltip="Repetir (Atalho: R)",
         )
 
-        self.player_slider = ft.Slider(
-            min=0,
-            max=100,
-            value=0,
-            active_color=SPOTIFY_GREEN,
-            disabled=True,
-            on_change_start=self._on_slider_seek_start,
-            on_change_end=self._on_slider_seek,
-            expand=True,
+        # Barra de progresso customizada (0% foco de teclado)
+        self.progress_track = ft.Container(
+            width=self._progress_bar_width,
+            height=4,
+            bgcolor=t["nav_inactive"],
+            border_radius=2,
+            top=8,
+            left=0,
+        )
+        self.progress_fill = ft.Container(
+            width=0,
+            height=4,
+            bgcolor=SPOTIFY_GREEN,
+            border_radius=2,
+            top=8,
+            left=0,
+        )
+        self.progress_thumb = ft.Container(
+            width=12,
+            height=12,
+            bgcolor=SPOTIFY_GREEN,
+            border_radius=6,
+            top=4,
+            left=0,
+        )
+        self.progress_bar_stack = ft.Stack(
+            width=self._progress_bar_width,
+            height=20,
+            controls=[self.progress_track, self.progress_fill, self.progress_thumb],
+        )
+        self.player_slider = ft.GestureDetector(
+            mouse_cursor=ft.MouseCursor.CLICK,
+            on_tap_down=self._on_progress_tap,
+            on_horizontal_drag_start=self._on_progress_drag_start,
+            on_horizontal_drag_update=self._on_progress_drag_update,
+            on_horizontal_drag_end=self._on_progress_drag_end,
+            content=self.progress_bar_stack,
         )
 
         self.player_time_text = ft.Text(
@@ -347,53 +619,96 @@ class LibraryView:
             "", size=10, weight=ft.FontWeight.BOLD, color=SPOTIFY_GREEN, visible=False
         )
 
-        self.btn_sleep_timer = ft.PopupMenuButton(
-            icon=ft.Icons.BEDTIME_OUTLINED,
-            icon_color=t["text_muted"],
-            icon_size=20,
+        # Sleep Timer sem foco (GestureDetector -> AlertDialog)
+        self.icon_sleep_timer = ft.Icon(
+            ft.Icons.BEDTIME_OUTLINED,
+            color=t["text_muted"],
+            size=20,
+        )
+        self.btn_sleep_timer = self._sem_foco(
+            ft.Container(
+                content=self.icon_sleep_timer,
+                padding=6,
+                border_radius=20,
+                alignment=ft.Alignment(0, 0),
+            ),
+            on_click=self._open_sleep_timer_menu,
             tooltip="Sleep Timer (Pausar automaticamente)",
-            items=[
-                ft.PopupMenuItem(content="Desativar Timer", on_click=lambda _: self._set_sleep_timer(0)),
-                ft.PopupMenuItem(content="Ao fim desta música", on_click=lambda _: self._set_sleep_timer(-1)),
-                ft.PopupMenuItem(content="15 minutos", on_click=lambda _: self._set_sleep_timer(15)),
-                ft.PopupMenuItem(content="30 minutos", on_click=lambda _: self._set_sleep_timer(30)),
-                ft.PopupMenuItem(content="45 minutos", on_click=lambda _: self._set_sleep_timer(45)),
-                ft.PopupMenuItem(content="60 minutos", on_click=lambda _: self._set_sleep_timer(60)),
-            ],
         )
 
-        self.btn_lyrics = ft.IconButton(
-            icon=ft.Icons.LYRICS_OUTLINED,
-            icon_color=t["text_muted"],
-            icon_size=20,
-            tooltip="Mostrar/Ocultar Letra (.lrc)",
+        self.icon_lyrics = ft.Icon(
+            ft.Icons.LYRICS_OUTLINED, color=t["text_muted"], size=20
+        )
+        self.btn_lyrics = self._sem_foco(
+            ft.Container(content=self.icon_lyrics, padding=8, border_radius=20),
             on_click=self._toggle_lyrics_panel,
+            tooltip="Mostrar/Ocultar Letra (.lrc)",
         )
 
-        self.btn_mute = ft.IconButton(
-            icon=ft.Icons.VOLUME_OFF_ROUNDED if self.is_muted else ft.Icons.VOLUME_UP_ROUNDED,
-            icon_color=t["text_muted"],
-            icon_size=20,
-            padding=ft.Padding.all(4),
-            tooltip="Silenciar / Ativar som (Atalho: M)",
+        self.icon_mute = ft.Icon(
+            ft.Icons.VOLUME_OFF_ROUNDED if self.is_muted else ft.Icons.VOLUME_UP_ROUNDED,
+            color=t["text_muted"],
+            size=20,
+        )
+        self.btn_mute = self._sem_foco(
+            ft.Container(
+                content=self.icon_mute,
+                padding=ft.Padding.symmetric(horizontal=6, vertical=6),
+                border_radius=20,
+                alignment=ft.Alignment(0, 0),
+            ),
             on_click=self._on_toggle_mute,
+            tooltip="Silenciar / Ativar som (Atalho: M)",
         )
 
-        self.volume_slider = ft.Slider(
-            min=0,
-            max=100,
-            value=int(self.volume_level * 100),
-            width=110,
-            padding=0,
-            active_color=SPOTIFY_GREEN,
-            on_change=self._on_volume_change,
+        # Barra de volume customizada (0% foco de teclado)
+        self.volume_track = ft.Container(
+            width=self._volume_bar_width,
+            height=4,
+            bgcolor=t["nav_inactive"],
+            border_radius=2,
+            top=8,
+            left=0,
+        )
+        self.volume_fill = ft.Container(
+            width=self.volume_level * self._volume_bar_width,
+            height=4,
+            bgcolor=SPOTIFY_GREEN,
+            border_radius=2,
+            top=8,
+            left=0,
+        )
+        self.volume_thumb = ft.Container(
+            width=12,
+            height=12,
+            bgcolor=SPOTIFY_GREEN,
+            border_radius=6,
+            top=4,
+            left=max(
+                0.0,
+                min(
+                    self._volume_bar_width - 12.0,
+                    (self.volume_level * self._volume_bar_width) - 6.0,
+                ),
+            ),
+        )
+        self.volume_bar_stack = ft.Stack(
+            width=self._volume_bar_width,
+            height=20,
+            controls=[self.volume_track, self.volume_fill, self.volume_thumb],
+        )
+        self.volume_slider = ft.GestureDetector(
+            mouse_cursor=ft.MouseCursor.CLICK,
+            on_tap_down=self._apply_volume_from_event,
+            on_horizontal_drag_update=self._apply_volume_from_event,
+            content=self.volume_bar_stack,
         )
 
         volume_group = ft.Container(
             padding=ft.Padding.only(right=8),
             content=ft.Row(
                 controls=[self.btn_mute, self.volume_slider],
-                spacing=0,
+                spacing=4,
                 tight=True,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
@@ -424,7 +739,11 @@ class LibraryView:
                         spacing=0,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    self.player_slider,
+                    ft.Container(
+                        expand=True,
+                        alignment=ft.Alignment(0, 0),
+                        content=self.player_slider,
+                    ),
                     self.player_time_text,
                     self.btn_lyrics,
                     self.btn_sleep_timer,
@@ -485,56 +804,159 @@ class LibraryView:
         self.player_title_text.color = t["text_primary"]
         self.player_artist_text.color = t["text_muted"]
         self.player_cover_placeholder.bgcolor = t["input"]
-        self.btn_prev_track.icon_color = t["text_primary"]
-        self.btn_next_track.icon_color = t["text_primary"]
+        self.icon_prev_track.color = t["text_primary"]
+        self.icon_next_track.color = t["text_primary"]
+        self.icon_mute.color = t["text_muted"]
+        self.progress_track.bgcolor = t["nav_inactive"]
+        self.volume_track.bgcolor = t["nav_inactive"]
         if self.repeat_mode == "off":
-            self.btn_repeat.icon_color = t["text_muted"]
+            self.icon_repeat.color = t["text_muted"]
         if not self.shuffle_enabled:
-            self.btn_shuffle.icon_color = t["text_muted"]
+            self.icon_shuffle.color = t["text_muted"]
         if not self.lyrics_visible:
-            self.btn_lyrics.icon_color = t["text_muted"]
+            self.icon_lyrics.color = t["text_muted"]
         if not self.sleep_deadline and not self.sleep_stop_after_track:
-            self.btn_sleep_timer.icon_color = t["text_muted"]
+            self.icon_sleep_timer.color = t["text_muted"]
+
+        # Botões neutros do topo
+        self._box_new_playlist.bgcolor = t["nav_inactive"]
+        self._ico_new_playlist.color = t["text_primary"]
+        self._txt_new_playlist.color = t["text_primary"]
+        self._box_export_playlist.bgcolor = t["nav_inactive"]
+        self._ico_export_playlist.color = t["text_primary"]
+        self._txt_export_playlist.color = t["text_primary"]
+
         self._render_playlist_chips()
         self._render_library_list(self.visible_tracks)
-        btn_neutral_style = ft.ButtonStyle(
-            bgcolor=t["nav_inactive"],
-            color=t["text_primary"],
-            padding=ft.Padding.symmetric(horizontal=18, vertical=10),
-            shape=ft.RoundedRectangleBorder(radius=20),
-            text_style=ft.TextStyle(weight=ft.FontWeight.BOLD, size=13),
-        )
-        self.btn_new_playlist.style = btn_neutral_style
-        self.btn_export_playlist.style = btn_neutral_style
 
     # ================= SLEEP TIMER =================
+    def _open_sleep_timer_menu(self, e=None):
+        def escolher(minutos: int):
+            self._close_modal()
+            self._set_sleep_timer(minutos)
+
+        dlg = ft.AlertDialog(
+            title=ft.Text("Sleep Timer"),
+            content=ft.Column(
+                controls=[
+                    ft.ListTile(title=ft.Text("Desativar Timer"), on_click=lambda _: escolher(0)),
+                    ft.ListTile(title=ft.Text("Ao fim desta música"), on_click=lambda _: escolher(-1)),
+                    ft.ListTile(title=ft.Text("15 minutos"), on_click=lambda _: escolher(15)),
+                    ft.ListTile(title=ft.Text("30 minutos"), on_click=lambda _: escolher(30)),
+                    ft.ListTile(title=ft.Text("45 minutos"), on_click=lambda _: escolher(45)),
+                    ft.ListTile(title=ft.Text("60 minutos"), on_click=lambda _: escolher(60)),
+                ],
+                tight=True,
+                width=280,
+            ),
+            actions=[
+                ft.TextButton(content="Fechar", on_click=lambda _: self._close_modal())
+            ],
+        )
+        self._open_modal(dlg)
+
     def _set_sleep_timer(self, minutos: int):
         t = self.themes[self._get_theme()]
         if minutos == 0:
             self.sleep_deadline = None
             self.sleep_stop_after_track = False
-            self.btn_sleep_timer.icon = ft.Icons.BEDTIME_OUTLINED
-            self.btn_sleep_timer.icon_color = t["text_muted"]
+            self.icon_sleep_timer.icon = ft.Icons.BEDTIME_OUTLINED
+            self.icon_sleep_timer.color = t["text_muted"]
             self.sleep_badge_text.visible = False
         elif minutos == -1:
             self.sleep_deadline = None
             self.sleep_stop_after_track = True
-            self.btn_sleep_timer.icon = ft.Icons.BEDTIME_ROUNDED
-            self.btn_sleep_timer.icon_color = SPOTIFY_GREEN
+            self.icon_sleep_timer.icon = ft.Icons.BEDTIME_ROUNDED
+            self.icon_sleep_timer.color = SPOTIFY_GREEN
             self.sleep_badge_text.value = "1 faixa"
             self.sleep_badge_text.visible = True
         else:
             self.sleep_stop_after_track = False
             self.sleep_deadline = time.monotonic() + (minutos * 60)
-            self.btn_sleep_timer.icon = ft.Icons.BEDTIME_ROUNDED
-            self.btn_sleep_timer.icon_color = SPOTIFY_GREEN
+            self.icon_sleep_timer.icon = ft.Icons.BEDTIME_ROUNDED
+            self.icon_sleep_timer.color = SPOTIFY_GREEN
             self.sleep_badge_text.value = f"{minutos}m"
             self.sleep_badge_text.visible = True
         self.page.update()
 
+    # ================= MENU DE OPÇÕES DA MÚSICA (3 PONTOS SEM FOCO) =================
+    def _open_track_options_menu(self, track: dict, in_custom_pl: bool, current_pl_name: str):
+        def acao(fn):
+            self._close_modal()
+            fn()
+
+        opcoes = [
+            ft.ListTile(
+                leading=ft.Icon(ft.Icons.PLAYLIST_ADD_ROUNDED, color=SPOTIFY_GREEN),
+                title=ft.Text("Adicionar a uma Playlist..."),
+                on_click=lambda _: acao(lambda: self._open_add_to_playlist_modal(track)),
+            ),
+            ft.ListTile(
+                leading=ft.Icon(ft.Icons.EDIT_ROUNDED),
+                title=ft.Text("Editar Informações (Tags / Capa)"),
+                on_click=lambda _: acao(lambda: self._open_edit_metadata_dialog(track)),
+            ),
+            ft.ListTile(
+                leading=ft.Icon(ft.Icons.AUTO_FIX_HIGH_ROUNDED, color=SPOTIFY_GREEN),
+                title=ft.Text("Gerar Letra com IA (Whisper)..."),
+                on_click=lambda _: acao(lambda: self._open_whisper_model_dialog(track)),
+            ),
+        ]
+
+        if track.get("has_lrc"):
+            opcoes.extend(
+                [
+                    ft.ListTile(
+                        leading=ft.Icon(ft.Icons.EDIT_NOTE_ROUNDED),
+                        title=ft.Text("Editar Letra (.lrc)"),
+                        on_click=lambda _: acao(lambda: self._open_edit_lrc_dialog(track)),
+                    ),
+                    ft.ListTile(
+                        leading=ft.Icon(ft.Icons.LYRICS_OUTLINED),
+                        title=ft.Text("Excluir Letra (.lrc)"),
+                        on_click=lambda _: acao(lambda: self._confirm_delete_lrc(track)),
+                    ),
+                ]
+            )
+
+        opcoes.append(
+            ft.ListTile(
+                leading=ft.Icon(ft.Icons.FOLDER_OPEN_ROUNDED),
+                title=ft.Text("Abrir no Explorer (Diretório)"),
+                on_click=lambda _: acao(lambda: self._reveal_in_explorer(track)),
+            )
+        )
+
+        if in_custom_pl:
+            opcoes.append(
+                ft.ListTile(
+                    leading=ft.Icon(ft.Icons.PLAYLIST_REMOVE_ROUNDED),
+                    title=ft.Text(f"Remover de '{current_pl_name}'"),
+                    on_click=lambda _: acao(
+                        lambda: self._remove_from_current_pl(current_pl_name, track)
+                    ),
+                )
+            )
+
+        opcoes.append(
+            ft.ListTile(
+                leading=ft.Icon(ft.Icons.DELETE_FOREVER_ROUNDED, color=ft.Colors.RED_400),
+                title=ft.Text("Excluir Arquivo do Disco", color=ft.Colors.RED_400),
+                on_click=lambda _: acao(lambda: self._confirm_delete_track_from_disk(track)),
+            )
+        )
+
+        dlg = ft.AlertDialog(
+            title=ft.Text(track["title"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            content=ft.Column(controls=opcoes, tight=True, width=340),
+            actions=[
+                ft.TextButton(content="Fechar", on_click=lambda _: self._close_modal())
+            ],
+        )
+        self._open_modal(dlg)
+
     # ================= WHISPER IA (.LRC) & CACHE DE MODELOS =================
     def _open_whisper_model_dialog(self, track: dict):
-        """Permite escolher o modelo (small ou large-v3) e excluir modelos baixados do disco."""
         if not track or self.is_generating_whisper:
             return
 
@@ -586,6 +1008,25 @@ class LibraryView:
 
         atualizar_lista_modelos_cache()
 
+        demucs_switch = ft.Switch(
+            label="Isolar voz antes de transcrever (Demucs)",
+            value=False,
+            active_color=SPOTIFY_GREEN,
+        )
+        demucs_aviso = ft.Text(
+            "Opcional: melhora a precisão em músicas com batida forte, mas pode demorar bem mais.",
+            size=11,
+            color=ft.Colors.AMBER_400,
+        )
+
+        def iniciar_com_modelo(modelo: str):
+            self._close_modal()
+            self._gerar_lrc_whisper_para_track(
+                track,
+                model_size=modelo,
+                use_demucs=bool(demucs_switch.value),
+            )
+
         dlg = ft.AlertDialog(
             modal=True,
             title=ft.Text("Gerar Letra Sincronizada com IA"),
@@ -613,6 +1054,10 @@ class LibraryView:
                         on_click=lambda _: iniciar_com_modelo("large-v3"),
                     ),
                     ft.Divider(),
+                    demucs_switch,
+                    demucs_aviso,
+                    ft.Divider(),
+                    ft.Divider(),
                     ft.Text(
                         "Modelos salvos no computador (liberar espaço):",
                         size=12,
@@ -630,7 +1075,12 @@ class LibraryView:
         )
         self._open_modal(dlg)
 
-    def _gerar_lrc_whisper_para_track(self, track: dict, model_size: str = "small"):
+    def _gerar_lrc_whisper_para_track(
+        self,
+        track: dict,
+        model_size: str = "small",
+        use_demucs: bool = False,
+    ):
         if self.is_generating_whisper:
             return
 
@@ -655,6 +1105,7 @@ class LibraryView:
                 track["path"],
                 model_size=model_size,
                 status_callback=on_status,
+                use_demucs=use_demucs,
             )
             self.is_generating_whisper = False
             self.whisper_status_msg = ""
@@ -720,7 +1171,6 @@ class LibraryView:
             if not texto_bruto:
                 return
 
-            # Garante que cada linha tenha timestamp [mm:ss.xx] e reordena cronologicamente
             regex_ts = re.compile(r"^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$")
             entradas = []
             for raw_line in texto_bruto.splitlines():
@@ -735,7 +1185,6 @@ class LibraryView:
                     txt = m.group(3).strip() or "♪"
                     entradas.append((ms, f"[{mins:02d}:{secs:05.2f}] {txt}"))
                 else:
-                    # Se o usuário digitou uma linha sem colchete de tempo, assume [00:00.00]
                     entradas.append((0, f"[00:00.00] {linha}"))
 
             entradas.sort(key=lambda x: x[0])
@@ -863,7 +1312,7 @@ class LibraryView:
             )
             self._close_modal()
             if ok:
-                self.refresh_library()
+                self.refresh_library(force=True)
                 if (
                     self.current_playing_track
                     and os.path.abspath(self.current_playing_track["path"])
@@ -984,7 +1433,6 @@ class LibraryView:
     def _on_keyboard_shortcut(self, e: ft.KeyboardEvent):
         if not self.container.visible:
             return
-        # Bloqueia atalhos se a busca estiver focada OU se houver qualquer diálogo/editor aberto
         if self._modal_open or getattr(self.search_input, "focused", False):
             return
 
@@ -1003,7 +1451,10 @@ class LibraryView:
             self._on_toggle_repeat(None)
 
     # ================= SCAN, FILTROS & PLAYLISTS =================
-    def refresh_library(self):
+    def refresh_library(self, force: bool = False):
+        if self.all_tracks and not force:
+            return
+
         pasta = self._get_output_path()
         self.all_tracks = scan_music_library(pasta)
         self.playlists = load_playlists()
@@ -1017,6 +1468,20 @@ class LibraryView:
 
     def _restore_last_player_session(self):
         cfg = load_config()
+
+        # Restaura última playlist / filtro selecionado
+        saved_filter = cfg.get("last_selected_filter", "ALL")
+        if saved_filter == "ALL":
+            self.selected_filter = "ALL"
+        elif saved_filter.startswith("PL:"):
+            pl_name = saved_filter.split(":", 1)[1]
+            if pl_name in self.playlists:
+                self.selected_filter = saved_filter
+        elif saved_filter.startswith("FOLDER:"):
+            pasta_nome = saved_filter.split(":", 1)[1]
+            if any(tr["folder"] == pasta_nome for tr in self.all_tracks):
+                self.selected_filter = saved_filter
+
         last_path = cfg.get("last_track_path", "")
         last_pos = int(cfg.get("last_track_pos_ms", 0))
         if not last_path:
@@ -1033,10 +1498,7 @@ class LibraryView:
         self.current_playing_track = encontrada
         self.player_title_text.value = encontrada["title"]
         self.player_artist_text.value = encontrada["artist"]
-        self.btn_play_pause.disabled = False
-        self.btn_prev_track.disabled = False
-        self.btn_next_track.disabled = False
-        self.player_slider.disabled = False
+        self._set_player_controls_disabled(False)
 
         dur_ms = int(encontrada.get("duration_ms", 0))
         self.current_duration_ms = dur_ms
@@ -1044,8 +1506,8 @@ class LibraryView:
         self.current_position_ms = last_pos
 
         if dur_ms > 0:
-            pct = min(100, max(0, (last_pos / dur_ms) * 100)) if last_pos > 0 else 0
-            self.player_slider.value = pct
+            pct = min(100.0, max(0.0, (last_pos / dur_ms) * 100.0)) if last_pos > 0 else 0.0
+            self._update_progress_visual(pct)
             cur_s = last_pos // 1000
             tot_s = dur_ms // 1000
             self.player_time_text.value = (
@@ -1059,21 +1521,32 @@ class LibraryView:
             self.player_cover_placeholder.visible = False
 
         self.audio_player.src = norm_last
+        # Carrega a letra (.lrc) da última música restaurada, se existir
+        lrc_path = encontrada.get("lrc_path") or (
+            os.path.splitext(encontrada["path"])[0] + ".lrc"
+        )
+        if os.path.exists(lrc_path):
+            self.current_lyrics = parse_lrc_file(lrc_path)
+        else:
+            self.current_lyrics = []
+        self.active_lyric_idx = -1
 
     def _on_auto_generate_genres(self, e):
         if not self.all_tracks:
             self.refresh_library()
 
-        self.btn_auto_genre.disabled = True
-        self.btn_auto_genre.content = "Identificando Gêneros..."
+        self.btn_auto_genre.on_tap = None
+        self._txt_auto_genre.value = "Identificando Gêneros..."
+        self._box_auto_genre.opacity = 0.65
         self.page.update()
 
         def tarefa_generos():
             self.all_tracks = enriquecer_generos_biblioteca(self.all_tracks)
             self.playlists, criadas = generate_genre_playlists(self.all_tracks)
 
-            self.btn_auto_genre.disabled = False
-            self.btn_auto_genre.content = "Auto-Playlists por Gênero"
+            self.btn_auto_genre.on_tap = self._on_auto_generate_genres
+            self._txt_auto_genre.value = "Auto-Playlists por Gênero"
+            self._box_auto_genre.opacity = 1.0
             self._render_playlist_chips()
             self._apply_filters()
             self.page.show_dialog(
@@ -1091,9 +1564,7 @@ class LibraryView:
             self._close_modal()
             if nome:
                 self.playlists = create_playlist(nome, is_smart=False)
-                self.selected_filter = f"PL:{nome}"
-                self._render_playlist_chips()
-                self._apply_filters()
+                self._select_filter(f"PL:{nome}")
 
         nome_field = ft.TextField(
             label="Nome da Playlist",
@@ -1167,11 +1638,13 @@ class LibraryView:
         self.playlists = delete_playlist(pl_name)
         if self.selected_filter == f"PL:{pl_name}":
             self.selected_filter = "ALL"
+            save_config({"last_selected_filter": "ALL"})
         self._render_playlist_chips()
         self._apply_filters()
 
     def _select_filter(self, filter_key: str):
         self.selected_filter = filter_key
+        save_config({"last_selected_filter": filter_key})
         self._render_playlist_chips()
         self._apply_filters()
 
@@ -1344,12 +1817,11 @@ class LibraryView:
                 self._track_completed = False
                 self.player_title_text.value = "Nenhuma música selecionada"
                 self.player_artist_text.value = "Clique em uma faixa acima para ouvir"
-                self.btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
-                self.btn_play_pause.disabled = True
-                self.player_slider.value = 0
-                self.player_slider.disabled = True
+                self.icon_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                self._set_player_controls_disabled(True)
+                self._update_progress_visual(0)
 
-            self.refresh_library()
+            self.refresh_library(force=True)
             self.page.show_dialog(
                 ft.SnackBar(
                     content=ft.Text("Arquivo excluído do computador."),
@@ -1435,87 +1907,53 @@ class LibraryView:
             row_bg = t["input"] if is_current else t["chip_bg"]
             title_color = SPOTIFY_GREEN if is_current else t["text_primary"]
 
-            menu_items = [
-                ft.PopupMenuItem(
-                    content="Adicionar a uma Playlist...",
-                    icon=ft.Icons.PLAYLIST_ADD_ROUNDED,
-                    on_click=lambda e, track=tr: self._open_add_to_playlist_modal(track),
-                ),
-                ft.PopupMenuItem(
-                    content="Editar Informações (Tags / Capa)",
-                    icon=ft.Icons.EDIT_ROUNDED,
-                    on_click=lambda e, track=tr: self._open_edit_metadata_dialog(track),
-                ),
-                ft.PopupMenuItem(
-                    content="Gerar Letra com IA (Whisper)...",
-                    icon=ft.Icons.AUTO_FIX_HIGH_ROUNDED,
-                    on_click=lambda e, track=tr: self._open_whisper_model_dialog(track),
-                ),
-            ]
-            if tr.get("has_lrc"):
-                menu_items.extend(
-                    [
-                        ft.PopupMenuItem(
-                            content="Editar Letra (.lrc)",
-                            icon=ft.Icons.EDIT_NOTE_ROUNDED,
-                            on_click=lambda e, track=tr: self._open_edit_lrc_dialog(track),
-                        ),
-                        ft.PopupMenuItem(
-                            content="Excluir Letra (.lrc)",
-                            icon=ft.Icons.LYRICS_OUTLINED,
-                            on_click=lambda e, track=tr: self._confirm_delete_lrc(track),
-                        ),
-                    ]
-                )
-            menu_items.append(
-                ft.PopupMenuItem(
-                    content="Abrir no Explorer (Diretório)",
-                    icon=ft.Icons.FOLDER_OPEN_ROUNDED,
-                    on_click=lambda e, track=tr: self._reveal_in_explorer(track),
-                )
-            )
-            if in_custom_pl:
-                menu_items.append(
-                    ft.PopupMenuItem(
-                        content=f"Remover de '{current_pl_name}'",
-                        icon=ft.Icons.PLAYLIST_REMOVE_ROUNDED,
-                        on_click=lambda e, track=tr, pl=current_pl_name: self._remove_from_current_pl(
-                            pl, track
-                        ),
-                    )
-                )
-            menu_items.append(
-                ft.PopupMenuItem(
-                    content="Excluir Arquivo do Disco",
-                    icon=ft.Icons.DELETE_FOREVER_ROUNDED,
-                    on_click=lambda e, track=tr: self._confirm_delete_track_from_disk(track),
-                )
-            )
-
             reorder_controls = []
             if is_manual_pl:
                 reorder_controls.extend(
                     [
-                        ft.IconButton(
-                            icon=ft.Icons.ARROW_UPWARD_ROUNDED,
-                            icon_size=16,
-                            tooltip="Mover para cima na playlist",
-                            disabled=(idx == 0),
+                        self._sem_foco(
+                            ft.Container(
+                                content=ft.Icon(ft.Icons.ARROW_UPWARD_ROUNDED, size=16),
+                                padding=4,
+                                border_radius=12,
+                                opacity=0.35 if idx == 0 else 1.0,
+                            ),
                             on_click=lambda e, track=tr, pl=current_pl_name: self._move_track_order(
                                 pl, track, -1
                             ),
+                            tooltip="Mover para cima na playlist",
+                            disabled=(idx == 0),
                         ),
-                        ft.IconButton(
-                            icon=ft.Icons.ARROW_DOWNWARD_ROUNDED,
-                            icon_size=16,
-                            tooltip="Mover para baixo na playlist",
-                            disabled=(idx == len(tracks) - 1),
+                        self._sem_foco(
+                            ft.Container(
+                                content=ft.Icon(ft.Icons.ARROW_DOWNWARD_ROUNDED, size=16),
+                                padding=4,
+                                border_radius=12,
+                                opacity=0.35 if idx == len(tracks) - 1 else 1.0,
+                            ),
                             on_click=lambda e, track=tr, pl=current_pl_name: self._move_track_order(
                                 pl, track, 1
                             ),
+                            tooltip="Mover para baixo na playlist",
+                            disabled=(idx == len(tracks) - 1),
                         ),
                     ]
                 )
+
+            # Botão de 3 pontos sem foco (GestureDetector -> AlertDialog)
+            btn_more = self._sem_foco(
+                ft.Container(
+                    content=ft.Icon(
+                        ft.Icons.MORE_VERT_ROUNDED, size=18, color=t["text_muted"]
+                    ),
+                    padding=6,
+                    border_radius=16,
+                ),
+                on_click=lambda e, track=tr, icp=in_custom_pl, cpl=current_pl_name: self._open_track_options_menu(
+                    track, icp, cpl
+                ),
+                tooltip="Opções da música",
+            )
 
             item_tile = ft.Container(
                 bgcolor=row_bg,
@@ -1577,11 +2015,7 @@ class LibraryView:
                             width=42,
                             text_align=ft.TextAlign.RIGHT,
                         ),
-                        ft.PopupMenuButton(
-                            icon=ft.Icons.MORE_VERT_ROUNDED,
-                            icon_size=18,
-                            items=menu_items,
-                        ),
+                        btn_more,
                     ],
                     spacing=8,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -1592,17 +2026,34 @@ class LibraryView:
         self.page.update()
 
     # ================= REPRODUÇÃO, LETRAS & TIMERS =================
-    async def _play_track(self, track: dict, start_ms: int = 0):
+    async def _play_track(
+        self,
+        track: dict,
+        start_ms: int = 0,
+        add_to_history: bool = True,
+        clear_forward: bool = True,
+    ):
+        if clear_forward:
+            self._forward_history.clear()
+
+        if (
+            add_to_history
+            and self.current_playing_track
+            and os.path.abspath(self.current_playing_track["path"]) != os.path.abspath(track["path"])
+        ):
+            prev_path = os.path.abspath(self.current_playing_track["path"])
+            if not self._play_history or self._play_history[-1] != prev_path:
+                self._play_history.append(prev_path)
+                if len(self._play_history) > 50:
+                    self._play_history.pop(0)
+
         self.current_playing_track = track
         self._track_completed = False
         self.player_title_text.value = track["title"]
         self.player_artist_text.value = track["artist"]
-        self.btn_play_pause.disabled = False
-        self.btn_prev_track.disabled = False
-        self.btn_next_track.disabled = False
-        self.btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
-        self.player_slider.disabled = False
-        self.player_slider.value = 0
+        self._set_player_controls_disabled(False)
+        self.icon_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+        self._update_progress_visual(0)
         self.pending_seek_ms = start_ms
         self._last_ui_tick = 0.0
 
@@ -1634,6 +2085,9 @@ class LibraryView:
             if start_ms > 0:
                 await self.audio_player.seek(ft.Duration(milliseconds=start_ms))
             self.is_playing = True
+            if self.smtc:
+                self.smtc.atualizar_musica(track["title"], track["artist"], True)
+            self.icon_play_pause.update()
         except RuntimeError:
             self.is_playing = False
             return
@@ -1644,7 +2098,16 @@ class LibraryView:
         t = self.themes[self._get_theme()]
         self.lyrics_visible = not self.lyrics_visible
         self.lyrics_panel.visible = self.lyrics_visible
-        self.btn_lyrics.icon_color = SPOTIFY_GREEN if self.lyrics_visible else t["text_muted"]
+        self.icon_lyrics.color = SPOTIFY_GREEN if self.lyrics_visible else t["text_muted"]
+
+        if self.lyrics_visible and self.current_playing_track and not self.current_lyrics:
+            lrc_path = self.current_playing_track.get("lrc_path") or (
+                os.path.splitext(self.current_playing_track["path"])[0] + ".lrc"
+            )
+            if os.path.exists(lrc_path):
+                self.current_lyrics = parse_lrc_file(lrc_path)
+                self.active_lyric_idx = -1
+
         self._render_lyrics_lines()
         self.page.update()
 
@@ -1654,25 +2117,43 @@ class LibraryView:
         t = self.themes[self._get_theme()]
         self.lyrics_list_view.controls.clear()
 
+        track = self.current_playing_track
+        lrc_path = track.get("lrc_path", "") if track else ""
+        try:
+            self.lyrics_panel.update()
+        except Exception:
+            pass
+
         tem_letra = bool(self.current_lyrics) and not self.is_generating_whisper
         self.btn_edit_current_lrc.visible = tem_letra
         self.btn_delete_current_lrc.visible = tem_letra
 
         if self.is_generating_whisper:
             self.lyrics_list_view.controls.append(
-                ft.Column(
-                    controls=[
-                        ft.ProgressRing(color=SPOTIFY_GREEN, width=28, height=28),
-                        ft.Text(
-                            self.whisper_status_msg or "Processando com Whisper IA...",
-                            size=12,
-                            color=SPOTIFY_GREEN,
-                        ),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    spacing=10,
+                ft.Container(
+                    expand=True,
+                    alignment=ft.Alignment(0, 0),
+                    padding=ft.Padding.only(top=40),
+                    content=ft.Column(
+                        controls=[
+                            ft.ProgressRing(color=SPOTIFY_GREEN, width=32, height=32),
+                            ft.Text(
+                                self.whisper_status_msg or "Processando com Whisper IA...",
+                                size=12,
+                                color=SPOTIFY_GREEN,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                        ],
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        spacing=12,
+                    ),
                 )
             )
+            try:
+                self.lyrics_panel.update()
+            except Exception:
+                pass
             return
 
         if not self.current_lyrics:
@@ -1683,15 +2164,13 @@ class LibraryView:
                     color=t["text_muted"],
                 )
             ]
-            if self.current_playing_track:
+            if track:
                 controls_empty.append(
                     ft.Button(
                         content="Gerar Letra com IA (Whisper)",
                         icon=ft.Icons.AUTO_FIX_HIGH_ROUNDED,
                         style=ft.ButtonStyle(bgcolor=SPOTIFY_GREEN, color="#000000"),
-                        on_click=lambda _: self._open_whisper_model_dialog(
-                            self.current_playing_track
-                        ),
+                        on_click=lambda _: self._open_whisper_model_dialog(track),
                     )
                 )
             self.lyrics_list_view.controls.append(
@@ -1710,6 +2189,11 @@ class LibraryView:
                 )
             )
 
+        try:
+            self.lyrics_panel.update()
+        except Exception:
+            pass
+
     def _get_current_track_index(self) -> int:
         if not self.current_playing_track or not self.visible_tracks:
             return -1
@@ -1721,13 +2205,42 @@ class LibraryView:
     async def _on_prev_track_click(self, e):
         if not self.visible_tracks:
             return
+
+        if self.shuffle_enabled and self._play_history:
+            while self._play_history:
+                prev_path = self._play_history.pop()
+                encontrada = next(
+                    (tr for tr in self.all_tracks if os.path.abspath(tr["path"]) == prev_path),
+                    None,
+                )
+                if encontrada:
+                    if self.current_playing_track:
+                        cur_path = os.path.abspath(self.current_playing_track["path"])
+                        if not self._forward_history or self._forward_history[-1] != cur_path:
+                            self._forward_history.append(cur_path)
+                    await self._play_track(encontrada, add_to_history=False, clear_forward=False)
+                    return
+
         idx = self._get_current_track_index()
         prev_idx = (idx - 1) % len(self.visible_tracks) if idx >= 0 else 0
-        await self._play_track(self.visible_tracks[prev_idx])
+        await self._play_track(self.visible_tracks[prev_idx], add_to_history=False, clear_forward=False)
 
     async def _on_next_track_click(self, e):
         if not self.visible_tracks:
             return
+
+        # Se voltou antes, avança de volta para a exata música em que estava
+        if self.shuffle_enabled and self._forward_history:
+            while self._forward_history:
+                next_path = self._forward_history.pop()
+                encontrada = next(
+                    (tr for tr in self.all_tracks if os.path.abspath(tr["path"]) == next_path),
+                    None,
+                )
+                if encontrada:
+                    await self._play_track(encontrada, add_to_history=True, clear_forward=False)
+                    return
+
         if self.shuffle_enabled and len(self.visible_tracks) > 1:
             candidatos = [
                 tr
@@ -1746,44 +2259,37 @@ class LibraryView:
         t = self.themes[self._get_theme()]
         self.shuffle_enabled = not self.shuffle_enabled
         save_config({"shuffle_enabled": self.shuffle_enabled})
-        self.btn_shuffle.icon_color = SPOTIFY_GREEN if self.shuffle_enabled else t["text_muted"]
+        self.icon_shuffle.color = SPOTIFY_GREEN if self.shuffle_enabled else t["text_muted"]
         self.page.update()
 
     def _on_toggle_repeat(self, e):
         t = self.themes[self._get_theme()]
         if self.repeat_mode == "off":
             self.repeat_mode = "all"
-            self.btn_repeat.icon = ft.Icons.REPEAT_ROUNDED
-            self.btn_repeat.icon_color = SPOTIFY_GREEN
+            self.icon_repeat.icon = ft.Icons.REPEAT_ROUNDED
+            self.icon_repeat.color = SPOTIFY_GREEN
         elif self.repeat_mode == "all":
             self.repeat_mode = "one"
-            self.btn_repeat.icon = ft.Icons.REPEAT_ONE_ROUNDED
-            self.btn_repeat.icon_color = SPOTIFY_GREEN
+            self.icon_repeat.icon = ft.Icons.REPEAT_ONE_ROUNDED
+            self.icon_repeat.color = SPOTIFY_GREEN
         else:
             self.repeat_mode = "off"
-            self.btn_repeat.icon = ft.Icons.REPEAT_ROUNDED
-            self.btn_repeat.icon_color = t["text_muted"]
+            self.icon_repeat.icon = ft.Icons.REPEAT_ROUNDED
+            self.icon_repeat.color = t["text_muted"]
         save_config({"repeat_mode": self.repeat_mode})
-        self.page.update()
-
-    def _on_volume_change(self, e):
-        self.volume_level = round(float(self.volume_slider.value) / 100.0, 2)
-        self.is_muted = self.volume_level == 0
-        self.audio_player.volume = self.volume_level
-        self.btn_mute.icon = (
-            ft.Icons.VOLUME_OFF_ROUNDED if self.is_muted else ft.Icons.VOLUME_UP_ROUNDED
-        )
-        save_config({"player_volume": self.volume_level})
         self.page.update()
 
     def _on_toggle_mute(self, e):
         self.is_muted = not self.is_muted
         if self.is_muted:
             self.audio_player.volume = 0.0
-            self.btn_mute.icon = ft.Icons.VOLUME_OFF_ROUNDED
+            self.icon_mute.icon = ft.Icons.VOLUME_OFF_ROUNDED
+            self._update_volume_visual(0.0)
         else:
-            self.audio_player.volume = self.volume_level if self.volume_level > 0 else 0.8
-            self.btn_mute.icon = ft.Icons.VOLUME_UP_ROUNDED
+            vol = self.volume_level if self.volume_level > 0 else 0.8
+            self.audio_player.volume = vol
+            self.icon_mute.icon = ft.Icons.VOLUME_UP_ROUNDED
+            self._update_volume_visual(vol)
         self.page.update()
 
     async def _on_play_pause_click(self, e):
@@ -1796,8 +2302,11 @@ class LibraryView:
             if self.is_playing:
                 await self.audio_player.pause()
                 self.is_playing = False
-                self.btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                self.icon_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
                 save_config({"last_track_pos_ms": self.current_position_ms})
+                if self.smtc:
+                    self.smtc.atualizar_status(False)
+                self.icon_play_pause.update()
             elif self._track_completed:
                 start = self.pending_seek_ms if self.pending_seek_ms > 0 else 0
                 await self._play_track(self.current_playing_track, start_ms=start)
@@ -1811,37 +2320,13 @@ class LibraryView:
                 else:
                     await self.audio_player.resume()
                 self.is_playing = True
-                self.btn_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                self.icon_play_pause.icon = ft.Icons.PAUSE_CIRCLE_FILLED_ROUNDED
+                if self.smtc:
+                    self.smtc.atualizar_status(True)
+                self.icon_play_pause.update()
             self.page.update()
         except RuntimeError:
             pass
-
-    def _on_slider_seek_start(self, e):
-        self._is_seeking = True
-
-    async def _on_slider_seek(self, e):
-        try:
-            if self.current_duration_ms > 0:
-                pos_ms = int((self.player_slider.value / 100) * self.current_duration_ms)
-                self.current_position_ms = pos_ms
-                self.pending_seek_ms = pos_ms if not self.is_playing else 0
-                self._last_ui_tick = 0.0
-
-                cur_s = pos_ms // 1000
-                tot_s = self.current_duration_ms // 1000
-                self.player_time_text.value = (
-                    f"{cur_s // 60:02d}:{cur_s % 60:02d} / {tot_s // 60:02d}:{tot_s % 60:02d}"
-                )
-                save_config({"last_track_pos_ms": pos_ms})
-
-                if self.is_playing:
-                    await self.audio_player.seek(ft.Duration(milliseconds=pos_ms))
-
-                self.page.update()
-        except RuntimeError:
-            pass
-        finally:
-            self._is_seeking = False
 
     def _on_audio_duration_change(self, e):
         if e.duration is not None:
@@ -1880,8 +2365,8 @@ class LibraryView:
                 else getattr(e.position, "in_milliseconds", 0)
             )
             self.current_position_ms = pos_ms
-            pct = min(100, max(0, (pos_ms / self.current_duration_ms) * 100))
-            self.player_slider.value = pct
+            pct = min(100.0, max(0.0, (pos_ms / self.current_duration_ms) * 100.0))
+            self._update_progress_visual(pct)
 
             cur_s = pos_ms // 1000
             tot_s = self.current_duration_ms // 1000
@@ -1919,10 +2404,12 @@ class LibraryView:
                 self.is_playing = False
                 self.current_position_ms = 0
                 self.pending_seek_ms = 0
-                self.btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
-                self.player_slider.value = 0
+                self.icon_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+                self._update_progress_visual(0)
                 tot_s = self.current_duration_ms // 1000
                 self.player_time_text.value = f"00:00 / {tot_s // 60:02d}:{tot_s % 60:02d}"
+                if self.smtc:
+                    self.smtc.atualizar_status(False)
                 try:
                     self.page.update()
                 except RuntimeError:
@@ -1947,8 +2434,10 @@ class LibraryView:
                     return
 
             self.is_playing = False
-            self.btn_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
-            self.player_slider.value = 0
+            self.icon_play_pause.icon = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED
+            self._update_progress_visual(0)
+            if self.smtc:
+                self.smtc.atualizar_status(False)
             try:
                 self.page.update()
             except RuntimeError:
