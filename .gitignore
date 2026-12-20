@@ -9,3 +9,4 @@ config.json
 playlists.json
 .DS_Store
 Thumbs.db
+*.zip
